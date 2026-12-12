@@ -1,0 +1,303 @@
+"""Descriptive counts from authored PR events on completed local dates."""
+
+import json
+import re
+import subprocess
+from collections import Counter, defaultdict
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from statistics import median
+from zoneinfo import ZoneInfo
+
+
+FIELDS = """qualifying_days qualifying_prs mean_per_coding_day median_per_coding_day
+active_days functional_prs mean_per_active_day scheduled_days scheduled_functional_prs
+mean_per_scheduled_workday off_schedule_functional_prs""".split()
+
+
+def instant(value):
+    parsed = datetime.fromisoformat(value)
+    if parsed.utcoffset() is None:
+        raise ValueError("timestamp requires an offset")
+    return parsed.astimezone(UTC)
+
+
+def classify(event):
+    if re.match(r"^(?:chore(?:\([^)]*\))?:\s*)?(?:roll[ -]?out|bump|release)(?:\s|:|$)",
+                event.get("title", ""), re.I):
+        return "excluded"
+    files = event.get("changed_files")
+    if not isinstance(files, list) or not files or not all(isinstance(path, str) and path for path in files):
+        return "ambiguous"
+    unknown = False
+    for filename in files:
+        path = Path(filename.lower())
+        if (set(path.parts) & {"docs", "tests", "test", "__tests__", "spec", ".changeset", "releases"}
+                or path.suffix in {".md", ".rst", ".lock"}
+                or re.search(r"(^test_|[._-](test|spec)\.|^requirements.*\.txt$)", path.name)
+                or path.name in {"package.json", "package-lock.json", "go.sum", "go.mod",
+                                 "cargo.toml", "pyproject.toml", "pom.xml", "changelog", "version"}):
+            continue
+        if (set(path.parts) & {"src", "lib", "app", "config", "runtime"}
+                or path.suffix in {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java",
+                                   ".kt", ".swift", ".c", ".cpp", ".sh", ".yaml", ".yml", ".toml"}):
+            return "functional"
+        unknown = True
+    return "ambiguous" if unknown else "excluded"
+
+
+def gh_api(endpoint, *fields):
+    command = ["gh", "api", "--method", "GET", endpoint]
+    for field in fields:
+        command.extend(["-f", field])
+    return json.loads(subprocess.check_output(command, timeout=45, stderr=subprocess.DEVNULL))
+
+
+API_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError)
+
+
+def accessible(repo):
+    try:
+        return gh_api(f"repos/{repo}")["full_name"].lower() == repo
+    except API_ERRORS:
+        return False
+
+
+def collect(login, repositories, start, end, access):
+    events, receipts = [], []
+    pending = [(repositories, start, end)]
+    requests_left = 256
+    while pending:
+        repos, first, last = pending.pop()
+        status = "complete"
+        try:
+            if not all(access[repo] for repo in repos):
+                if len(repos) > 1:
+                    pending.extend(([repo], first, last) for repo in repos)
+                    continue
+                raise ValueError()
+            inclusive = last - timedelta(seconds=1)
+            query = " ".join(["is:pr", f"author:{login}", f"created:{first.isoformat()}..{inclusive.isoformat()}",
+                              *(f"repo:{repo}" for repo in repos)])
+            found = {}
+            expected = None
+            for page in range(1, 11):
+                if requests_left <= 0:
+                    raise ValueError()
+                requests_left -= 1
+                result = gh_api("search/issues", f"q={query}", "per_page=100", f"page={page}")
+                total = result["total_count"]
+                if result["incomplete_results"] or (expected is not None and expected != total):
+                    raise ValueError()
+                expected = total
+                for item in result["items"]:
+                    repo = item["repository_url"].split("/repos/")[-1].lower()
+                    opened = instant(item["created_at"])
+                    if (repo not in repos or item["user"]["login"].lower() != login
+                            or not first <= opened < last or not item.get("node_id")
+                            or "pull_request" not in item):
+                        raise ValueError()
+                    found[item["node_id"]] = repo, item
+                if total > 1000:
+                    break
+                if len(found) == total:
+                    break
+                if len(result["items"]) != 100:
+                    raise ValueError()
+            if expected > 1000:
+                if len(repos) > 1:
+                    pending.extend(([repo], first, last) for repo in repos)
+                elif last - first > timedelta(seconds=1):
+                    midpoint = first + timedelta(seconds=int((last - first).total_seconds()) // 2)
+                    pending.extend([(repos, first, midpoint), (repos, midpoint, last)])
+                else:
+                    raise ValueError()
+                continue
+            if len(found) != expected:
+                raise ValueError()
+            for identity, (repo, item) in found.items():
+                files = gh_api(f"repos/{repo}/pulls/{int(item['number'])}/files", "per_page=100")
+                events.append(dict(id=identity, author=login, repository=repo, created_at=item["created_at"],
+                                   title=item["title"], changed_files=[row["filename"] for row in files]
+                                   if len(files) < 100 else []))
+        except API_ERRORS:
+            status = "failed"
+        receipts.extend(dict(login=login, repository=repo, status=status, fetched_at=datetime.now(UTC).isoformat(),
+                             **{"from": first.isoformat(), "until": last.isoformat()}) for repo in repos)
+    return events, receipts
+
+
+def scheduled(calendar, dates):
+    try:
+        if not (date.fromisoformat(calendar["covered_from"]) <= dates[0]
+                and date.fromisoformat(calendar["covered_until"]) >= dates[-1]):
+            return None
+        hired = date.fromisoformat(calendar["employed_from"])
+        departed = date.fromisoformat(calendar["employed_until"]) if calendar.get("employed_until") else date.max
+        leave = {date.fromisoformat(day) for day in calendar["pto_dates"] + calendar["holiday_dates"]}
+        return {day for day in dates if day.weekday() < 5 and hired <= day <= departed and day not in leave}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def throughput_reports(args, members, conn):
+    try:
+        return _reports(args, members, conn)
+    except (ValueError, TypeError, KeyError, AttributeError, OSError):
+        raise SystemExit("Invalid throughput configuration or event source") from None
+
+
+def _reports(args, members, conn):
+    reports = {member["id"]: dict.fromkeys(FIELDS) | dict(status="unavailable", coverage=[],
+               classification_counts={}) for member in members}
+    if not getattr(args, "refresh", False) or not getattr(args, "throughput_config", None):
+        return reports
+    if not 1 <= args.days <= 366 or args.threshold < 1:
+        raise ValueError("throughput requires 1–366 days and a positive threshold")
+    config = json.loads(Path(args.throughput_config).read_text())
+    zone = ZoneInfo(args.timezone)
+    as_of = instant(args.as_of) if args.as_of else datetime.now(UTC)
+    today = as_of.astimezone(zone).date()
+    dates = [today - timedelta(days=offset) for offset in range(args.days, 0, -1)]
+    start, end = [datetime.combine(day, time.min, zone).astimezone(UTC) for day in (dates[0], today)]
+    if not isinstance(config["repositories"], list) or not config["repositories"]:
+        raise ValueError()
+    repos = sorted({repo.lower() for repo in config["repositories"]})
+    if any(not re.fullmatch(r"[a-z0-9-]+/[a-z0-9_.-]+", repo) or repo.split("/")[1] in {".", ".."}
+           for repo in repos):
+        raise ValueError("invalid repository")
+    aliases = {key.lower(): values for key, values in config.get("identities", {}).items()}
+    if any(not isinstance(values, list) or not all(re.fullmatch(r"[a-zA-Z0-9-]+", login)
+                                                   for login in [key, *values])
+           for key, values in aliases.items()):
+        raise ValueError()
+    calendars = {key.lower(): value for key, value in config.get("calendars", {}).items()}
+    owners = defaultdict(set)
+    for record, primary in conn.execute("SELECT id, github FROM members WHERE github IS NOT NULL"):
+        for login in [primary, *aliases.get(primary.lower(), [])]:
+            owners[login.lower()].add(record)
+    access = {}
+    source = json.loads(Path(args.event_source).read_text()) if args.event_source else None
+    for member in members:
+        primary = (member.get("github") or "").lower()
+        logins = {primary, *(alias.lower() for alias in aliases.get(primary, []))}
+        report = reports[member["id"]]
+        report.update(status="incomplete", threshold=args.threshold, timezone=args.timezone,
+                     as_of=as_of.isoformat(), events=[], calendar_status="unavailable",
+                     window_from=start.isoformat(), window_until=end.isoformat())
+        if not repos or not all(re.fullmatch(r"[a-z0-9-]+", login) and owners[login] == {member["id"]}
+                                for login in logins):
+            continue
+        events, receipts = [], []
+        if args.event_source:
+            if not isinstance(source, dict) or not isinstance(source.get("events"), list):
+                continue
+            events, receipts = source["events"], source.get("coverage") or []
+        else:
+            if not access:
+                access = {repo: accessible(repo) for repo in repos}
+            for login in sorted(logins):
+                rows, windows = collect(login, repos, start, end, access)
+                events.extend(rows)
+                receipts.extend(windows)
+        complete = True
+        for login in sorted(logins):
+            for repo in repos:
+                intervals = []
+                failures = set()
+                windows = []
+                for row in receipts:
+                    if not isinstance(row, dict) or not all(isinstance(row.get(key), str)
+                                                           for key in ("login", "repository")):
+                        complete = False
+                        continue
+                    if row["login"].lower() != login or row["repository"].lower() != repo:
+                        continue
+                    try:
+                        window_start, window_end = instant(row["from"]), instant(row["until"])
+                    except (ValueError, TypeError, KeyError):
+                        failures.add("unknown")
+                        continue
+                    windows.append({key: row.get(key) for key in ("from", "until", "status", "fetched_at")})
+                    if window_start < end and window_end > start:
+                        if row.get("status") == "complete":
+                            intervals.append((window_start, window_end))
+                        else:
+                            failures.add(row.get("status") or "unknown")
+                cursor = start
+                for left, right in sorted(intervals):
+                    if left > cursor:
+                        break
+                    cursor = max(cursor, right)
+                status = "complete" if cursor >= end else "stale" if windows else "missing"
+                if failures:
+                    status = sorted(failures)[0]
+                complete &= status == "complete"
+                report["coverage"].append(dict(login=login, repository=repo, status=status,
+                                               windows=sorted(windows, key=lambda row: json.dumps(row, sort_keys=True))))
+        seen = {}
+        conflicting = set()
+        authors = defaultdict(set)
+        for row in events:
+            if isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("author"), str):
+                repo = str(row.get("repository", "")).lower()
+                if repo in repos:
+                    authors[row["id"]].add((repo, row["author"].lower()))
+        counts = Counter()
+        daily = Counter()
+        for event in events:
+            if not isinstance(event, dict) or not all(isinstance(event.get(key), str)
+                                                      for key in ("author", "repository")):
+                complete = False
+                continue
+            if event["author"].lower() not in logins or event["repository"].lower() not in repos:
+                continue
+            try:
+                opened = instant(event["created_at"])
+            except (ValueError, TypeError, KeyError):
+                complete = False
+                continue
+            if not start <= opened < end:
+                continue
+            if not isinstance(event.get("id"), str) or not event["id"]:
+                complete = False
+                continue
+            event = event | {"title": event.get("title") or ""}
+            identity = event["id"]
+            if any(repo != event["repository"].lower() or author not in logins
+                   for repo, author in authors[identity]):
+                complete = False
+                continue
+            category = classify(event)
+            signature = (opened, category)
+            if identity in seen:
+                if seen[identity] != signature:
+                    conflicting.add(identity)
+                    complete = False
+                continue
+            seen[identity] = signature
+            report["events"].append({key: event[key] for key in ("id", "repository", "created_at", "title")}
+                                    | {"classification": category})
+        report["events"] = [row for row in report["events"] if row["id"] not in conflicting]
+        for row in report["events"]:
+            opened, category = seen[row["id"]]
+            counts[category] += 1
+            if category == "functional":
+                daily[opened.astimezone(zone).date()] += 1
+        report["classification_counts"] = dict(counts)
+        if not complete:
+            continue
+        total = sum(daily.values())
+        qualifying = [count for count in daily.values() if count >= args.threshold]
+        report.update(status="complete", functional_prs=total, active_days=len(daily),
+                      mean_per_active_day=total / len(daily) if daily else None,
+                      qualifying_days=len(qualifying), qualifying_prs=sum(qualifying),
+                      mean_per_coding_day=sum(qualifying) / len(qualifying) if qualifying else None,
+                      median_per_coding_day=median(qualifying) if qualifying else None)
+        schedule = scheduled(calendars.get(primary, {}), dates)
+        if schedule is not None:
+            numerator = sum(daily[day] for day in schedule)
+            report.update(calendar_status="complete", scheduled_days=len(schedule),
+                          scheduled_functional_prs=numerator, off_schedule_functional_prs=total - numerator,
+                          mean_per_scheduled_workday=numerator / len(schedule) if schedule else None)
+    return reports

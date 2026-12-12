@@ -978,6 +978,8 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
     if only_team and "team_id" in (members[0] if members else {}):
         members = [m for m in members if str(m.get("team_id")) == str(only_team)]
 
+    from ascend.analysis.throughput import throughput_reports
+    throughput = throughput_reports(args, members, conn)
     profiles = []
     for m in members:
         agg = _aggregate_member_metrics(conn, m["id"], days)
@@ -1011,6 +1013,7 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
                 "prs_merged": agg.get("prs_merged", 0),
             },
             "frameworks": frameworks_report(_fw_metrics(agg, days), period_days=days),
+            "throughput": throughput[m["id"]],
         })
 
     # Cohort-relative standing: for each dimension, z-score within the member's cohort.
@@ -1058,6 +1061,12 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
     parts.append(header)
     parts.append("-" * len(header))
     for p in profiles:
+        if getattr(args, "refresh", False):
+            flow = p["throughput"]
+            parts.append(f"{p['member']} · PR throughput {flow['status']} · "
+                         f"functional PRs {flow['functional_prs']} · qualifying days {flow['qualifying_days']} · "
+                         f"mean/qualifying day {flow['mean_per_coding_day']} · "
+                         f"mean/scheduled day {flow['mean_per_scheduled_workday']} (details in --json)")
         if not p["has_data"]:
             parts.append(f"{p['member'][:21]:<22}{p['level'][:9]:<10}  — no snapshot data in window")
             continue

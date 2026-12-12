@@ -264,6 +264,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--team", help="Filter by team")
     p.add_argument("--days", type=int, default=90, help="Lookback days (default: 90)")
     p.add_argument("--sort", help="Sort by metric key (e.g. reopened, stale_hours) or 'name'")
+    p.add_argument("--refresh", action="store_true")
+    p.add_argument("--throughput-config", metavar="FILE")
+    p.add_argument("--event-source", metavar="FILE")
+    p.add_argument("--timezone", default="UTC")
+    p.add_argument("--threshold", type=int, default=2)
+    p.add_argument("--as-of", metavar="TIMESTAMP")
     p.add_argument("--json", action="store_true", help="JSON output")
     p.add_argument("--copy", action="store_true", help="Copy to clipboard")
 
