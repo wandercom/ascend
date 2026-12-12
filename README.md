@@ -305,7 +305,9 @@ Include every relevant event and receipt for every alias and repository on each 
 Receipt starts are inclusive and ends exclusive. A newer timestamped complete receipt spanning
 the window can supersede an older failure. Coverage gaps and rate-limit errors suppress rates.
 Refresh evidence is ephemeral. The report retains its usual audit log.
-See [collection limits and synthetic verification](checks/throughput.md).
+Changed-file lists that hit the collection limit are classified as ambiguous. This refresh
+only updates the new PR evidence; existing snapshot, Linear, and Slack metrics retain their own
+sync behavior. Run independent CLI checks with `PYTHONPATH=src python -m pytest tests/test_throughput_acceptance.py`.
 
 ## License
 
