@@ -3,6 +3,8 @@
 import json
 import re
 import subprocess
+import time as clock
+from email.utils import parsedate_to_datetime
 from collections import Counter, defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -53,11 +55,59 @@ def classify(event):
     return "ambiguous" if unknown else "excluded"
 
 
+class SourceFailure(ValueError):
+    """Provider failure with a report-safe category."""
+
+
+def retry_delay(headers):
+    value = headers.get("retry-after")
+    if value is not None:
+        if value.isdigit():
+            return int(value)
+        return max(0, parsedate_to_datetime(value).timestamp() - clock.time())
+    if "x-ratelimit-reset" in headers:
+        return max(0, int(headers["x-ratelimit-reset"]) + 1 - clock.time())
+    return 60
+
+
 def gh_api(endpoint, *fields):
-    command = ["gh", "api", "--method", "GET", endpoint]
+    command = ["gh", "api", "--include", "--method", "GET", endpoint]
     for field in fields:
         command.extend(["-f", field])
-    return json.loads(subprocess.check_output(command, timeout=45, stderr=subprocess.DEVNULL))
+    for attempt in range(2):
+        try:
+            response = subprocess.run(command, timeout=45, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            if attempt:
+                raise SourceFailure("timeout") from None
+            clock.sleep(1)
+            continue
+        output = response.stdout.replace(b"\r\n", b"\n")
+        header, separator, body = output.partition(b"\n\n")
+        if not header.startswith(b"HTTP/") or not separator:
+            if response.returncode:
+                raise SourceFailure("request_failed")
+            return json.loads(output)
+        lines = header.decode("latin-1").splitlines()
+        status = int(lines[0].split()[1])
+        headers = {}
+        for line in lines[1:]:
+            key, _, value = line.partition(":")
+            headers[key.lower()] = value.strip()
+        if 200 <= status < 300 and not response.returncode:
+            return json.loads(body)
+        if endpoint == "search/issues" and (status == 429 or status == 403 and
+                ("retry-after" in headers or headers.get("x-ratelimit-remaining") == "0")):
+            reason = "rate_limited"
+            delay = retry_delay(headers)
+        elif status in {500, 502, 503, 504}:
+            reason = "upstream_error"
+            delay = 1
+        else:
+            raise SourceFailure("access_denied" if status in {401, 403, 404} else "request_failed")
+        if attempt or delay > 65:
+            raise SourceFailure(reason)
+        clock.sleep(delay)
 
 
 API_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError)
@@ -77,12 +127,13 @@ def collect(login, repositories, start, end, access):
     while pending:
         repos, first, last = pending.pop()
         status = "complete"
+        failure = None
         try:
             if not all(access[repo] for repo in repos):
                 if len(repos) > 1:
                     pending.extend(([repo], first, last) for repo in repos)
                     continue
-                raise ValueError()
+                raise SourceFailure("repository_unavailable")
             inclusive = last - timedelta(seconds=1)
             query = " ".join(["is:pr", f"author:{login}", f"created:{first.isoformat()}..{inclusive.isoformat()}",
                               *(f"repo:{repo}" for repo in repos)])
@@ -128,9 +179,10 @@ def collect(login, repositories, start, end, access):
                                    title=item["title"], labels=item.get("labels", []),
                                    changed_files=[row["filename"] for row in files]
                                    if len(files) < 100 else []))
-        except API_ERRORS:
+        except API_ERRORS as error:
             status = "failed"
-        receipts.extend(dict(login=login, repository=repo, status=status, fetched_at=datetime.now(UTC).isoformat(),
+            failure = str(error) if isinstance(error, SourceFailure) else "source_incomplete"
+        receipts.extend(dict(login=login, repository=repo, status=status, failure=failure, fetched_at=datetime.now(UTC).isoformat(),
                              **{"from": first.isoformat(), "until": last.isoformat()}) for repo in repos)
     return events, receipts
 
@@ -237,7 +289,7 @@ def _reports(args, members, conn):
                     except (ValueError, TypeError, KeyError):
                         failures.add("unknown")
                         continue
-                    windows.append({key: row.get(key) for key in ("from", "until", "status", "fetched_at")})
+                    windows.append({key: row.get(key) for key in ("from", "until", "status", "fetched_at", "failure")})
                     if window_start < end and window_end > start:
                         fetched = instant(row["fetched_at"]) if row.get("fetched_at") else None
                         if row.get("status") == "complete":
