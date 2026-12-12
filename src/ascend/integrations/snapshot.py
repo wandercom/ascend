@@ -31,6 +31,50 @@ _WEIGHTS = {
 }
 _MAX_SCORE = 100.0
 
+# What `prs_opened` MEANS in a stored snapshot. Until 2026-11-11 the sync wrote
+# the count of PRs *currently open* (a stock) into `prs_opened` and weighted it
+# x3 into the index every single day — two PRs left to rot scored 6.0/day
+# forever, which reads as "On Track". `prs_opened` is now a flow (PRs created in
+# the snapshot window); the stock lives only in `open_prs`, outside the index.
+# Rows carry the basis so no reader has to guess which meaning it is looking at.
+PRS_OPENED_BASIS_KEY = "prs_opened_basis"
+BASIS_CREATED_IN_WINDOW = "created_in_window"          # exact: full created list
+BASIS_CREATED_LOWER_BOUND = "created_in_window_lower_bound"  # created list incomplete
+BASIS_BACKFILL = "backfill_created_at"                 # legacy row repaired from GitHub
+BASIS_NOT_COLLECTED = "not_collected"                  # no GitHub handle / GitHub error
+_FLOW_BASES = frozenset({
+    BASIS_CREATED_IN_WINDOW, BASIS_CREATED_LOWER_BOUND, BASIS_BACKFILL, BASIS_NOT_COLLECTED,
+})
+
+
+def activity_score(metrics: dict[str, Any]) -> float:
+    """The visible-activity index for one snapshot's metrics. The single
+    definition — the sync writes it and the legacy repair recomputes with it."""
+    raw = sum((metrics.get(k) or 0) * w for k, w in _WEIGHTS.items())
+    return float(min(raw, _MAX_SCORE))
+
+
+def is_legacy_open_stock(metrics: dict[str, Any], source: Optional[str] = None) -> bool:
+    """True when this row's `prs_opened` is the pre-fix open-PR STOCK, not a flow.
+
+    Only the buggy sync wrote `prs_opened` alongside an identical `open_prs` with
+    no basis marker; `computed`/manual rows never carried `open_prs` and their
+    `prs_opened` is already a flow.
+    """
+    if metrics.get(PRS_OPENED_BASIS_KEY) in _FLOW_BASES:
+        return False
+    if source is not None and source != "sync":
+        return False
+    return "open_prs" in metrics
+
+
+def prs_opened_flow(metrics: dict[str, Any], source: Optional[str] = None) -> int:
+    """PRs opened (created) in this snapshot's window — 0 for an unrepaired legacy
+    row, whose `prs_opened` is a stock and must never be summed across days."""
+    if is_legacy_open_stock(metrics, source):
+        return 0
+    return int(metrics.get("prs_opened") or 0)
+
 
 def take_snapshot(
     member_id: int,
@@ -65,6 +109,9 @@ def take_snapshot(
     metrics: dict[str, Any] = {
         "commits_count": 0,
         "prs_opened": 0,
+        # Overwritten below once GitHub data is in hand; a row that never gets
+        # there (no handle, GitHub error) says so instead of claiming an exact 0.
+        PRS_OPENED_BASIS_KEY: BASIS_NOT_COLLECTED,
         "prs_merged": 0,
         "issues_completed": 0,
         "issues_in_progress": 0,
@@ -119,7 +166,25 @@ def take_snapshot(
             if not gh_data.get("error"):
                 metrics["commits_count"] = len(gh_data.get("commits", []))
                 prs = gh_data.get("prs", {}) or {}
-                metrics["prs_opened"] = len(prs.get("open", []))
+                # FLOW, not stock: PRs this person CREATED in the window. The
+                # open-PR stock is recorded separately as `open_prs` below and is
+                # deliberately not part of the activity index.
+                if "opened" in prs:
+                    metrics["prs_opened"] = len(prs.get("opened") or [])
+                    metrics[PRS_OPENED_BASIS_KEY] = (
+                        BASIS_CREATED_IN_WINDOW
+                        if gh_data.get("prs_opened_complete", True)
+                        else BASIS_CREATED_LOWER_BOUND
+                    )
+                else:
+                    # Collector did not supply a created list — derive what can be
+                    # proven from the PRs in hand (misses created-then-closed).
+                    from ascend.integrations.github import _derive_opened
+                    metrics["prs_opened"] = len(_derive_opened(
+                        list(prs.get("open") or []), list(prs.get("merged") or []),
+                        since, until,
+                    ))
+                    metrics[PRS_OPENED_BASIS_KEY] = BASIS_CREATED_LOWER_BOUND
                 metrics["prs_merged"] = len(prs.get("merged", []))
                 metrics["reviews_given"] = gh_data.get("reviews_given", 0)
                 metrics["coauthored_commits"] = gh_data.get("coauthored_commits", 0)
@@ -207,8 +272,7 @@ def take_snapshot(
         errors.append("linear: API key not set")
 
     # Compute score
-    raw_score = sum(metrics[k] * _WEIGHTS[k] for k in _WEIGHTS)
-    score = min(raw_score, _MAX_SCORE)
+    score = activity_score(metrics)
 
     # Store in DB (upsert — re-runs on same day replace previous snapshot)
     existing = conn.execute(

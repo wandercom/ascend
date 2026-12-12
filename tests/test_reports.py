@@ -429,9 +429,11 @@ class TestReportHelpers:
         ]
         totals = _aggregate_metrics(snapshots)
         assert totals["commits_count"] == 8
-        # prs_opened and issues_in_progress are point-in-time metrics → max,
-        # not sum, to avoid double-counting items that persist across snapshots.
-        assert totals["prs_opened"] == 2
+        # prs_opened is a FLOW (PRs created per window) -> summed across days.
+        # (These rows carry no open_prs key, i.e. they are not legacy stock rows.)
+        assert totals["prs_opened"] == 3
+        # issues_in_progress is a point-in-time level -> max, not sum, to avoid
+        # double-counting items that persist across snapshots.
         assert totals["issues_in_progress"] == 1
         assert totals["prs_merged"] == 1
         assert totals["issues_completed"] == 3

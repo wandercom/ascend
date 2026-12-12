@@ -134,42 +134,213 @@ def fetch_commits(
     return {"error": None, "data": commits, "warning": warning}
 
 
+# `gh pr list` page caps. The open list is a STOCK (everything open right now), so
+# it must not be truncated: at limit 100 the monorepo (169 open on 2026-11-11) lost
+# 69 open PRs, undercounting open_prs / stale_hours / reviews for whoever owned them.
+_OPEN_PR_LIMIT = 1000
+# The created list is a FLOW; it starts small and grows until it provably covers
+# the window (see _fetch_created_prs).
+_CREATED_PR_LIMIT_START = 100
+_CREATED_PR_LIMIT_MAX = 6400
+
+
+def _created_at(pr: dict[str, Any]) -> datetime | None:
+    return _parse_iso(pr.get("created_at") or pr.get("createdAt"))
+
+
+def _is_created_within_window(
+    pr: dict[str, Any], since: datetime, *, until: datetime | None = None,
+) -> bool:
+    """True when the PR was CREATED within [since, until)."""
+    dt = _created_at(pr)
+    if dt is None:
+        return False
+    return dt >= _aware(since) and (until is None or dt < _aware(until))
+
+
+_ALL_HISTORY = datetime.min.replace(tzinfo=timezone.utc)
+_PR_FIELDS = (
+    "number,title,author,state,createdAt,updatedAt,mergedAt,closedAt,"
+    "reviewDecision,latestReviews,mergedBy,url"
+)
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+# The created list only needs identity + timestamps; `latestReviews` (the costly
+# field) is fetched for the open and merged lists, which is where reviews are read.
+_CREATED_PR_FIELDS = "number,title,author,state,createdAt,updatedAt,mergedAt,closedAt,url"
+
+
+def _fetch_created_prs(
+    repo_slug: str, since: datetime, *, start_limit: int = _CREATED_PR_LIMIT_START,
+) -> tuple[list[dict[str, Any]] | None, datetime | None]:
+    """List PRs in any state, newest-created first, back to at least ``since``.
+
+    Returns ``(prs, covered_from)``: every PR created at or after ``covered_from``
+    is in ``prs``. ``prs`` is None when gh failed. When the page cap is reached
+    before the list reaches ``since``, ``covered_from`` is later than ``since`` and
+    the caller must not treat the list as the full flow for that window.
+
+    Deliberately NOT a ``--search created:>=`` query: plain ``gh pr list`` pages the
+    repository's pullRequests connection (created-desc), which has no 1000-result
+    search cap, so one code path serves both the daily 24h sync and long backfills.
+    """
+    since = _aware(since)
+    limit = start_limit
+    while True:
+        stdout, _stderr, rc = _run_cmd([
+            "gh", "pr", "list", "--repo", repo_slug,
+            "--json", _CREATED_PR_FIELDS, "--state", "all", "--limit", str(limit),
+        ], timeout=max(30, limit // 10))
+        if rc != 0:
+            return None, None
+        prs = _parse_pr_list(stdout)
+        if len(prs) < limit:
+            return prs, _ALL_HISTORY  # the repo's entire PR history is in hand
+        created = [d for d in (_created_at(pr) for pr in prs) if d is not None]
+        oldest = min(created) if created else None
+        if oldest is not None and oldest < since:
+            return prs, oldest  # reached past the window start
+        if limit >= _CREATED_PR_LIMIT_MAX:
+            return prs, oldest
+        limit = min(limit * 4, _CREATED_PR_LIMIT_MAX)
+
+
+def _derive_opened(
+    open_prs: list[dict[str, Any]], merged_prs: list[dict[str, Any]],
+    since: datetime, until: datetime | None,
+) -> list[dict[str, Any]]:
+    """Fallback flow when the created list is unavailable: PRs created in the
+    window among those we already hold. A LOWER BOUND — it cannot see PRs that
+    were created and then closed unmerged inside the window."""
+    seen: set[Any] = set()
+    out = []
+    for pr in list(open_prs) + list(merged_prs):
+        key = pr.get("number")
+        if key in seen or not _is_created_within_window(pr, since, until=until):
+            continue
+        seen.add(key)
+        out.append(pr)
+    return out
+
+
+def _opened_in_window(
+    repo_slug: str, cached: dict[str, Any], merged: list[dict[str, Any]],
+    since: datetime, until: datetime | None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """PRs created in [since, until) for a cached repo, as ``(prs, complete)``.
+
+    Re-lists the repo when the cached created list does not reach back to
+    ``since`` (e.g. a backfill asking about an older day than the first call).
+    """
+    covered = cached.get("created_covered_from")
+    if cached.get("all_created") is None or covered is None or covered > _aware(since):
+        if not cached.get("error"):
+            created, covered = _fetch_created_prs(repo_slug, since)
+            if created is not None:
+                cached["all_created"], cached["created_covered_from"] = created, covered
+    covered = cached.get("created_covered_from")
+    if cached.get("all_created") is not None and covered is not None and covered <= _aware(since):
+        return [pr for pr in cached["all_created"]
+                if _is_created_within_window(pr, since, until=until)], True
+    return _derive_opened(cached.get("open", []), merged, since, until), False
+
+
 def fetch_prs(
     repo_slug: str, since: datetime, *, until: datetime | None = None,
 ) -> dict[str, Any]:
-    """Fetch open and recently merged PRs via gh CLI.  Results are cached."""
-    if repo_slug in _pr_cache:
-        cached = _pr_cache[repo_slug]
-        # Re-filter merged PRs for the current time window
-        merged = [pr for pr in cached.get("all_merged", [])
-                  if _is_within_window(pr, since, until=until)]
-        return {"error": cached.get("error"), "open": cached.get("open", []), "merged": merged}
+    """Fetch open, recently merged, and recently created PRs via gh CLI (cached).
 
-    fields = "number,title,author,state,createdAt,updatedAt,mergedAt,closedAt,reviewDecision,latestReviews,mergedBy,url"
+    Three different facts, kept separate because conflating them was the bug:
+      open   — STOCK: every PR open right now, whenever it was created.
+      merged — FLOW:  PRs merged within [since, until).
+      opened — FLOW:  PRs created within [since, until), in any state.
+    ``opened_complete`` is False when ``opened`` is only a lower bound.
+    """
+    if repo_slug not in _pr_cache:
+        stdout_open, stderr_open, rc_open = _run_cmd([
+            "gh", "pr", "list", "--repo", repo_slug,
+            "--json", _PR_FIELDS, "--state", "open", "--limit", str(_OPEN_PR_LIMIT),
+        ], timeout=120)
 
-    stdout_open, stderr_open, rc_open = _run_cmd([
-        "gh", "pr", "list", "--repo", repo_slug,
-        "--json", fields, "--state", "open", "--limit", "100",
-    ])
+        since_str = since.strftime("%Y-%m-%dT%H:%M:%S")
+        stdout_merged, stderr_merged, rc_merged = _run_cmd([
+            "gh", "pr", "list", "--repo", repo_slug,
+            "--json", _PR_FIELDS, "--state", "merged",
+            "--search", f"merged:>={since_str}", "--limit", "100",
+        ])
 
-    since_str = since.strftime("%Y-%m-%dT%H:%M:%S")
-    stdout_merged, stderr_merged, rc_merged = _run_cmd([
-        "gh", "pr", "list", "--repo", repo_slug,
-        "--json", fields, "--state", "merged",
-        "--search", f"merged:>={since_str}", "--limit", "100",
-    ])
+        # A slug GitHub cannot resolve is not a repo in this org (a stray local
+        # directory). The merged query is a SEARCH, which "succeeds" with zero
+        # results for a nonexistent repo — so without this check such a directory
+        # looked like a healthy empty repo whose created list then failed, which
+        # marked every member's PR flow as an incomplete lower bound.
+        not_a_repo = rc_open != 0 and "could not resolve to a repository" in stderr_open.lower()
+        if not_a_repo or (rc_open != 0 and rc_merged != 0):
+            err = (stderr_open or stderr_merged).strip() or "gh pr list failed"
+            _pr_cache[repo_slug] = {"error": err, "open": [], "all_merged": []}
+        else:
+            _pr_cache[repo_slug] = {
+                "error": None,
+                "open": _parse_pr_list(stdout_open) if rc_open == 0 else [],
+                "all_merged": _parse_pr_list(stdout_merged) if rc_merged == 0 else [],
+            }
 
-    if rc_open != 0 and rc_merged != 0:
-        err = (stderr_open or stderr_merged).strip()
-        _pr_cache[repo_slug] = {"error": err, "open": [], "all_merged": []}
-        return {"error": err, "open": [], "merged": []}
+    cached = _pr_cache[repo_slug]
+    if cached.get("error"):
+        return {"error": cached["error"], "open": [], "merged": [], "opened": [],
+                "opened_complete": False}
+    # Re-filter the flows for the current time window
+    merged = [pr for pr in cached.get("all_merged", [])
+              if _is_within_window(pr, since, until=until)]
+    opened, opened_complete = _opened_in_window(repo_slug, cached, merged, since, until)
+    return {"error": None, "open": cached.get("open", []), "merged": merged,
+            "opened": opened, "opened_complete": opened_complete}
 
-    open_prs = _parse_pr_list(stdout_open) if rc_open == 0 else []
-    all_merged = _parse_pr_list(stdout_merged) if rc_merged == 0 else []
-    merged_prs = [pr for pr in all_merged if _is_within_window(pr, since, until=until)]
 
-    _pr_cache[repo_slug] = {"error": None, "open": open_prs, "all_merged": all_merged}
-    return {"error": None, "open": open_prs, "merged": merged_prs}
+_REMOTE_SLUG_RE = re.compile(r"[:/]([^/:\s]+)/([^/\s]+?)(?:\.git)?/?$")
+_PR_URL_REPO_RE = re.compile(r"github\.com/[^/]+/([^/]+)/pull/\d+")
+
+
+def _repo_slug_for(repo: Path, github_org: str) -> str | None:
+    """GitHub ``org/name`` for a local clone, read from its ``origin`` remote.
+
+    The directory name is not the repo's identity: `dist` is a clone of
+    `distribution` (so `org/dist` 404'd and its PRs were never collected), and a
+    directory named after a since-renamed repo still resolves through GitHub's
+    redirect. Returns None when the clone belongs to a different owner. Falls
+    back to ``org/<dirname>`` only when the clone has no readable origin.
+    """
+    stdout, _, rc = _run_cmd(["git", "-C", str(repo), "remote", "get-url", "origin"])
+    m = _REMOTE_SLUG_RE.search(stdout.strip()) if rc == 0 else None
+    if not m:
+        return f"{github_org}/{repo.name}"
+    owner, name = m.group(1), m.group(2)
+    if owner.lower() != github_org.lower():
+        return None
+    return f"{github_org}/{name}"
+
+
+def _first_seen(prs: list[dict[str, Any]], seen: set[str]) -> list[dict[str, Any]]:
+    """Drop PRs already collected under another local directory.
+
+    Two clones of one repo (`event` + `events`), or a clone under a repo's old
+    name next to one under its new name (`old-name` + `new-name`),
+    both return the same PRs. A PR's URL is its canonical identity, so it is
+    counted once no matter how many directories lead to it.
+    """
+    out = []
+    for pr in prs:
+        url = pr.get("url")
+        if url:
+            if url in seen:
+                continue
+            seen.add(url)
+        out.append(pr)
+    return out
 
 
 def clear_pr_cache() -> None:
@@ -194,7 +365,8 @@ def fetch_all_github(
 
     handles = {m["github"] for m in members if m.get("github")}
     result: dict[str, dict[str, Any]] = {
-        h: {"error": None, "commits": [], "prs": {"open": [], "merged": []},
+        h: {"error": None, "commits": [], "prs": {"open": [], "merged": [], "opened": []},
+            "prs_opened_complete": True,
             "reviews_given": 0, "coauthored_commits": 0,
             "reviews_cross_repo": 0, "review_criticality_sum": 0.0,
             "prs_merged_without_human_approval": 0, "prs_merged_total": 0,
@@ -233,6 +405,8 @@ def fetch_all_github(
             pool.map(_fetch_repo, repo_dirs)
 
     touch_index: dict[tuple[str, str], list[tuple[int, Any, bool]]] = defaultdict(list)
+    seen_slugs: set[str] = set()
+    seen_pr_urls: dict[str, set[str]] = {"open": set(), "merged": set(), "opened": set()}
 
     for entry in repo_dirs:
         # Fetch ALL commits for the time window (not per-author). Body (%b) is
@@ -289,33 +463,53 @@ def fetch_all_github(
                         seen_coauthor.add((co_handle, h))
                         result[co_handle]["coauthored_commits"] += 1
 
-        # Fetch PRs once per repo (cached)
-        repo_slug = f"{github_org}/{entry.name}"
+        # Fetch PRs once per GitHub repo (cached). Identity comes from the origin
+        # remote, and each PR is counted once across all local directories.
+        repo_slug = _repo_slug_for(entry, github_org)
+        if repo_slug is None or repo_slug.lower() in seen_slugs:
+            continue
+        seen_slugs.add(repo_slug.lower())
         pr_result = fetch_prs(repo_slug, since, until=until)
         if pr_result.get("error"):
             continue
+        open_prs = _first_seen(pr_result.get("open", []), seen_pr_urls["open"])
+        merged_prs = _first_seen(pr_result.get("merged", []), seen_pr_urls["merged"])
+        opened_prs = _first_seen(pr_result.get("opened", []), seen_pr_urls["opened"])
 
-        for pr in pr_result.get("open", []):
+        for pr in open_prs:
             author = pr.get("author", "")
             if author in handles:
                 pr_copy = {**pr, "repo": entry.name}
                 result[author]["prs"]["open"].append(pr_copy)
 
-        for pr in pr_result.get("merged", []):
+        for pr in merged_prs:
             author = pr.get("author", "")
             if author in handles:
                 pr_copy = {**pr, "repo": entry.name}
                 result[author]["prs"]["merged"].append(pr_copy)
 
+        # FLOW: PRs created in the window, any state. This — not the open list —
+        # is what "PRs opened" means.
+        for pr in opened_prs:
+            author = pr.get("author", "")
+            if author in handles:
+                pr_copy = {**pr, "repo": entry.name}
+                result[author]["prs"]["opened"].append(pr_copy)
+        if not pr_result.get("opened_complete", False):
+            # A repo whose created list was unavailable/truncated makes every
+            # member's count a lower bound; say so rather than report it as exact.
+            for h in handles:
+                result[h]["prs_opened_complete"] = False
+
         # Multiplication: credit reviews given on others' PRs in this repo.
         _tally_reviews_given(
-            list(pr_result.get("open", [])) + list(pr_result.get("merged", [])),
+            list(open_prs) + list(merged_prs),
             handles, result, repo_name=entry.name,
         )
 
         # Governance: merged with no human approval (§1.5 Gate 4). Self-merge is
         # the norm here, so this is reported, never used to penalise an individual.
-        for pr in pr_result.get("merged", []):
+        for pr in merged_prs:
             author = pr.get("author", "")
             if author in handles:
                 result[author]["prs_merged_total"] += 1
@@ -371,6 +565,7 @@ def _parse_pr_list(stdout: str) -> list[dict[str, Any]]:
             "review_status": _review_label(review),
             "reviewers": _extract_reviewers(pr),
             "created_at": pr.get("createdAt", ""),
+            "updated_at": pr.get("updatedAt", ""),
             "merged_at": pr.get("mergedAt", ""),
             "merged_by": (pr.get("mergedBy") or {}).get("login", "") if isinstance(pr.get("mergedBy"), dict) else "",
             "human_approvals": _count_human_reviews(pr, "APPROVED"),
@@ -608,8 +803,12 @@ def compute_flow_metrics(
 ) -> dict[str, Any]:
     """Flow & latency metrics (ANALYSIS_STANDARD §1.C) over a member's PRs.
 
-    ``prs`` is shaped ``{"open": [...], "merged": [...]}`` where each PR is a
-    raw dict with camelCase keys (createdAt, updatedAt, mergedAt). Timestamps
+    ``prs`` is shaped ``{"open": [...], "merged": [...]}``. Each PR may carry
+    either raw gh camelCase keys (createdAt, updatedAt, mergedAt) or the
+    snake_case keys ``_parse_pr_list`` emits (created_at, updated_at, merged_at).
+    Only the camelCase form was read before 2026-11-11, while every production
+    caller passes the parsed form — so stale_hours, rotting_prs and
+    pr_cycle_p85_hours were 0 in every stored snapshot. Timestamps
     are ISO8601 strings that may end in 'Z'. PRs with missing/unparseable
     timestamps are skipped gracefully (never raise).
 
@@ -634,7 +833,7 @@ def compute_flow_metrics(
     for pr in open_prs:
         if not isinstance(pr, dict):
             continue
-        updated = _parse_iso(pr.get("updatedAt"))
+        updated = _parse_iso(pr.get("updatedAt") or pr.get("updated_at"))
         if updated is None:
             continue
         idle = now - updated
@@ -648,8 +847,8 @@ def compute_flow_metrics(
     for pr in merged_prs:
         if not isinstance(pr, dict):
             continue
-        created = _parse_iso(pr.get("createdAt"))
-        merged = _parse_iso(pr.get("mergedAt"))
+        created = _parse_iso(pr.get("createdAt") or pr.get("created_at"))
+        merged = _parse_iso(pr.get("mergedAt") or pr.get("merged_at"))
         if created is None or merged is None:
             continue
         delta_hours = (merged - created).total_seconds() / 3600.0

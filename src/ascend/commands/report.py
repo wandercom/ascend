@@ -103,14 +103,20 @@ def _get_flags(conn: sqlite3.Connection, member_id: int) -> list[str]:
 def _aggregate_metrics(snapshots: list[dict]) -> dict[str, int]:
     """Aggregate metrics across snapshots.
 
-    Event-based metrics (commits, merged PRs, completed issues) are summed.
-    Point-in-time metrics (open PRs, in-progress issues) use max to avoid
-    double-counting items that persist across multiple daily snapshots.
+    Flows (commits, PRs opened, PRs merged, completed issues) are events in a
+    window, so they are summed. Stocks (open PRs, in-progress issues) are a
+    level, so summing them double-counts whatever persists across days: open PRs
+    report the most recent snapshot's level, in-progress issues the max.
+
+    `prs_opened` was a stock before 2026-11-11 (see snapshot.prs_opened_flow);
+    an unrepaired legacy row contributes 0 to the flow rather than its stock.
     """
+    from ascend.integrations.snapshot import is_legacy_open_stock, prs_opened_flow
+
     # Metrics that represent cumulative events — sum them
     _SUM_KEYS = {"commits_count", "prs_merged", "issues_completed", "reviews_given", "coauthored_commits"}
     # Metrics that represent current state — take max
-    _MAX_KEYS = {"prs_opened", "issues_in_progress"}
+    _MAX_KEYS = {"issues_in_progress"}
 
     totals: dict[str, int] = {
         "commits_count": 0,
@@ -120,14 +126,37 @@ def _aggregate_metrics(snapshots: list[dict]) -> dict[str, int]:
         "issues_in_progress": 0,
         "reviews_given": 0,
         "coauthored_commits": 0,
+        "open_prs": 0,
     }
+    latest_date = ""
     for s in snapshots:
         m = s.get("metrics", {})
+        source = s.get("source")
         for k in _SUM_KEYS:
-            totals[k] += m.get(k, 0)
+            totals[k] += m.get(k, 0) or 0
         for k in _MAX_KEYS:
-            totals[k] = max(totals[k], m.get(k, 0))
+            totals[k] = max(totals[k], m.get(k, 0) or 0)
+        totals["prs_opened"] += prs_opened_flow(m, source)
+        # Open-PR stock: level at the most recent snapshot that recorded one.
+        stock = m.get("open_prs")
+        if stock is None and is_legacy_open_stock(m, source):
+            stock = m.get("prs_opened")
+        date = s.get("date") or ""
+        if stock is not None and date >= latest_date:
+            latest_date = date
+            totals["open_prs"] = int(stock or 0)
     return totals
+
+
+def _avg_score(snapshots: list[dict]) -> float:
+    """Mean activity index over the snapshots that HAVE one.
+
+    `computed` rows (pre-September history) store a NULL score. Summing them
+    raised TypeError and took down `report-performance --days 90`; counting them
+    as 0 would instead drag the average toward zero for days nobody scored.
+    """
+    scored = [s["score"] for s in snapshots if s.get("score") is not None]
+    return round(sum(scored) / len(scored), 1) if scored else 0
 
 
 def _compute_velocity(snapshots: list[dict], window_days: int = 28) -> float:
@@ -165,7 +194,9 @@ def _member_status(snapshots: list[dict], flags: list[str]) -> str:
     recent = [s for s in snapshots if s["date"] >= (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")]
     if not recent:
         return "Quiet"
-    avg_score = sum(s.get("score", 0) for s in recent) / len(recent)
+    # `computed` rows (pre-September history) carry a NULL score; treat as 0
+    # instead of crashing the whole report (TypeError on --days 90).
+    avg_score = sum(s.get("score", 0) or 0 for s in recent) / len(recent)
     if avg_score >= 15:
         return "Active"
     elif avg_score >= 5:
@@ -233,7 +264,7 @@ def cmd_report_performance(args: argparse.Namespace) -> None:
         velocity = _compute_velocity(snapshots)
         momentum = _compute_momentum(snapshots)
         status = _member_status(snapshots, flags)
-        avg_score = round(sum(s["score"] for s in snapshots) / len(snapshots), 1) if snapshots else 0
+        avg_score = _avg_score(snapshots)
         avg_sentiment = (
             round(sum(mt.get("sentiment_score") or 0 for mt in meetings) / len(meetings), 2)
             if meetings else None
@@ -277,6 +308,7 @@ def cmd_report_performance(args: argparse.Namespace) -> None:
             parts.append("### Activity")
             parts.append(f"- Commits: {r['metrics']['commits_count']}")
             parts.append(f"- PRs opened: {r['metrics']['prs_opened']}")
+            parts.append(f"- Open PRs (latest snapshot): {r['metrics'].get('open_prs', 0)}")
             parts.append(f"- PRs merged: {r['metrics']['prs_merged']}")
             parts.append(f"- Issues completed: {r['metrics']['issues_completed']}")
             parts.append(f"- Issues in progress: {r['metrics']['issues_in_progress']}")
@@ -340,7 +372,7 @@ def cmd_report_team(args: argparse.Namespace) -> None:
         totals = _aggregate_metrics(snapshots)
         velocity = _compute_velocity(snapshots)
         status = _member_status(snapshots, flags)
-        avg_score = round(sum(s["score"] for s in snapshots) / len(snapshots), 1) if snapshots else 0
+        avg_score = _avg_score(snapshots)
         member_reports.append({
             "member": m["name"],
             "status": status,
@@ -805,7 +837,7 @@ def cmd_report_custom(args: argparse.Namespace) -> None:
             f"PRs merged: {totals['prs_merged']}, Issues completed: {totals['issues_completed']}"
         )
         if snapshots:
-            avg_score = round(sum(s["score"] for s in snapshots) / len(snapshots), 1)
+            avg_score = _avg_score(snapshots)
             context_parts.append(f"Avg activity index: {avg_score} ({len(snapshots)} snapshots) — visible-output indicator, not a performance verdict")
         context_parts.append(f"Meetings: {len(meetings)}")
         if meetings:

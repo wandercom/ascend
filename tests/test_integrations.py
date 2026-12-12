@@ -103,14 +103,20 @@ class TestGitHubFetcher:
         ])
         with patch("ascend.integrations.github._run_cmd") as mock_cmd:
             mock_cmd.side_effect = [
-                (pr_json, "", 0),  # open PRs
-                ("[]", "", 0),  # merged PRs
+                (pr_json, "", 0),  # open PRs (stock)
+                ("[]", "", 0),  # merged PRs (flow)
+                (pr_json, "", 0),  # PRs created, any state (flow)
             ]
+            from ascend.integrations.github import clear_pr_cache
+            clear_pr_cache()
             result = fetch_prs("org/repo", datetime(2025, 1, 10, tzinfo=timezone.utc))
         assert result["error"] is None
         assert len(result["open"]) == 1
         assert result["open"][0]["number"] == 42
         assert result["open"][0]["review_status"] == "approved"
+        # #42 was created 2025-01-15, inside the window -> it is also "opened".
+        assert [pr["number"] for pr in result["opened"]] == [42]
+        assert result["opened_complete"] is True
 
     def test_review_label_mapping(self):
         from ascend.integrations.github import _review_label
@@ -328,12 +334,14 @@ class TestSnapshot:
         mock_gh = {
             "error": None,
             "commits": [{"hash": "abc"}, {"hash": "def"}],
-            "prs": {"open": [{"number": 1}], "merged": [{"number": 2}]},
+            # One PR sitting open (stock), one merged, one CREATED in the window.
+            "prs": {"open": [{"number": 1}], "merged": [{"number": 2}],
+                    "opened": [{"number": 3}]},
         }
         with patch("ascend.integrations.github.fetch_member_github", return_value=mock_gh):
             result = take_snapshot(1, "Alice", "alice", conn, config)
         assert result["metrics"]["commits_count"] == 2
-        assert result["metrics"]["prs_opened"] == 1
+        assert result["metrics"]["prs_opened"] == 1  # the created one, not the open one
         assert result["metrics"]["prs_merged"] == 1
         # Score: 2*1 + 1*3 + 1*5 = 10
         assert result["score"] == 10.0

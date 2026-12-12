@@ -155,10 +155,12 @@ class ReportsPanel(Vertical):
 
         for m in members:
             snapshots = conn.execute(
-                """SELECT metrics FROM performance_snapshots
+                """SELECT metrics, source FROM performance_snapshots
                    WHERE member_id = ? AND date >= ? AND date <= ?""",
                 (m["id"], from_date, to_date),
             ).fetchall()
+
+            from ascend.integrations.snapshot import prs_opened_flow
 
             commits = 0
             prs_opened = 0
@@ -166,7 +168,8 @@ class ReportsPanel(Vertical):
             for s in snapshots:
                 met = json.loads(s["metrics"]) if s["metrics"] else {}
                 commits += met.get("commits_count", 0)
-                prs_opened += met.get("prs_opened", 0)
+                # Flow only — an unrepaired legacy row holds the open-PR stock here.
+                prs_opened += prs_opened_flow(met, s["source"])
                 prs_merged += met.get("prs_merged", 0)
 
             parts.append(

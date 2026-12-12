@@ -330,8 +330,12 @@ def _print_github_summary(result):
     for r in result.get("results", []):
         commits = len(r.get("commits", []))
         prs_open = len(r.get("prs", {}).get("open", []))
+        prs_opened = len(r.get("prs", {}).get("opened", []))
         prs_merged = len(r.get("prs", {}).get("merged", []))
-        render_output(f"  {r['member']}: {commits} commits, {prs_open} open PRs, {prs_merged} merged PRs")
+        render_output(
+            f"  {r['member']}: {commits} commits, {prs_opened} PRs opened, "
+            f"{prs_merged} merged PRs, {prs_open} open PRs (stock)"
+        )
 
 
 def _print_linear_summary(result):
