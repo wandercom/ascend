@@ -27,32 +27,41 @@ def instant(value):
 def classify(event):
     title = event.get("title", "").strip()
     labels = event.get("labels") or []
-    markers = {"mechanical", "mechanical-rollout", "mechanical rollout", "rollout"}
+    markers = {"mechanical", "mechanical-rollout", "mechanical rollout", "mechanical_rollout"}
+    tags = {str(label.get("name", "") if isinstance(label, dict) else label).lower()
+            for label in labels if isinstance(label, (dict, str))}
     if (event.get("mechanical_rollout") is True or event.get("classification") in markers
-            or any((label.get("name", "") if isinstance(label, dict) else str(label)).lower() in markers
-                   for label in labels)
-            or re.match(r"^(?:\[(?:mechanical(?:[ -]rollout)?|rollout)\])", title, re.I)
-            or re.match(r"^(?:(?:\[[^\]]+\]|[\w.-]+(?:\([^)]*\))?:)\s*)*"
-                        r"(?:mechanical[ -]+)?(?:roll[ -]?out|bump|release)(?:\s|:|$)", title, re.I)):
-        return "excluded"
+            or tags & markers or re.search(r"\[mechanical(?:[ _-]rollout)?\]", title, re.I)
+            or re.match(r"^(?:(?:\[[^\]]+\]|[\w.-]+(?:\([^)]*\))?:)\s*)*mechanical[ -]rollout\b", title, re.I)):
+        return "excluded", "explicit_mechanical"
     files = event.get("changed_files")
     if not isinstance(files, list) or not files or not all(isinstance(path, str) and path for path in files):
-        return "ambiguous"
+        return "ambiguous", "missing_file_evidence"
     unknown = False
     for filename in files:
         path = Path(filename.lower())
+        if (path.is_absolute() or ".." in path.parts or set(path.parts) & {"generated", "gen", "dist", "vendor"}
+                or re.search(r"([._-](generated|gen)\.|\.pb\.go$|\.min\.js$)", path.name)):
+            unknown = True
+            continue
+        if (path.parts[:2] == (".github", "workflows") or path.name in {
+                "dependabot.yml", "dependabot.yaml", "renovate.json", "renovate.json5", ".gitlab-ci.yml"}
+                or ".circleci" in path.parts):
+            continue
         if (set(path.parts) & {"docs", "tests", "test", "__tests__", "spec", ".changeset", "releases"}
                 or path.suffix in {".md", ".rst", ".lock"}
                 or re.search(r"(^test_|[._-](test|spec)\.|^requirements.*\.txt$)", path.name)
                 or path.name in {"package.json", "package-lock.json", "go.sum", "go.mod",
                                  "cargo.toml", "pyproject.toml", "pom.xml", "changelog", "version"}):
             continue
-        if (set(path.parts) & {"src", "lib", "app", "config", "runtime"}
-                or path.suffix in {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java",
-                                   ".kt", ".swift", ".c", ".cpp", ".sh", ".yaml", ".yml", ".toml"}):
-            return "functional"
+        if (path.suffix in {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java",
+                            ".kt", ".swift", ".c", ".cpp", ".sh"}
+                or ("config" in path.parts and path.suffix in {".yaml", ".yml", ".json", ".toml"})):
+            if "rollout" in tags or re.search(r"\[rollout\]", title, re.I):
+                return "ambiguous", "rollout_with_runtime_changes"
+            return "functional", "runtime_or_configuration"
         unknown = True
-    return "ambiguous" if unknown else "excluded"
+    return ("ambiguous", "unverified_paths") if unknown else ("excluded", "non_runtime_files")
 
 
 class SourceFailure(ValueError):
@@ -96,8 +105,7 @@ def gh_api(endpoint, *fields):
             headers[key.lower()] = value.strip()
         if 200 <= status < 300 and not response.returncode:
             return json.loads(body)
-        if endpoint == "search/issues" and (status == 429 or status == 403 and
-                ("retry-after" in headers or headers.get("x-ratelimit-remaining") == "0")):
+        if status == 429 or status == 403 and ("retry-after" in headers or headers.get("x-ratelimit-remaining") == "0"):
             reason = "rate_limited"
             delay = retry_delay(headers)
         elif status in {500, 502, 503, 504}:
@@ -115,7 +123,9 @@ API_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeErr
 
 def accessible(repo):
     try:
-        return gh_api(f"repos/{repo}")["full_name"].lower() == repo
+        return True if gh_api(f"repos/{repo}")["full_name"].lower() == repo else "scope_mismatch"
+    except SourceFailure as error:
+        return str(error)
     except API_ERRORS:
         return False
 
@@ -129,11 +139,11 @@ def collect(login, repositories, start, end, access):
         status = "complete"
         failure = None
         try:
-            if not all(access[repo] for repo in repos):
+            if not all(access[repo] is True for repo in repos):
                 if len(repos) > 1:
                     pending.extend(([repo], first, last) for repo in repos)
                     continue
-                raise SourceFailure("repository_unavailable")
+                raise SourceFailure(access[repos[0]] or "repository_unavailable")
             inclusive = last - timedelta(seconds=1)
             query = " ".join(["is:pr", f"author:{login}", f"created:{first.isoformat()}..{inclusive.isoformat()}",
                               *(f"repo:{repo}" for repo in repos)])
@@ -344,7 +354,7 @@ def _reports(args, members, conn):
                    for repo, author in authors[identity]):
                 complete = False
                 continue
-            category = classify(event)
+            category, reason = classify(event)
             signature = (opened, category)
             if identity in seen:
                 if seen[identity] != signature:
@@ -353,7 +363,7 @@ def _reports(args, members, conn):
                 continue
             seen[identity] = signature
             report["events"].append({key: event[key] for key in ("id", "repository", "created_at", "title")}
-                                    | {"classification": category})
+                                    | {"classification": category, "classification_reason": reason})
         report["events"] = [row for row in report["events"] if row["id"] not in conflicting]
         for row in report["events"]:
             opened, category = seen[row["id"]]
