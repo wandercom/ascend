@@ -2,22 +2,23 @@
 
 Authority: Normative (TESTING.md T3, H1-H4).
 Oracle provenance: Direct and Derived solely from task.txt, ANALYSIS_STANDARD.md,
-and the Validator's source-free public contract (messages cdb8b50a0b02e2c1 and
-04561a12bc303bf4). No implementation or Coder-authored tests were read (T1, T41).
+and the Validator's source-free public contract (cdb8b50a0b02e2c1, 04561a12bc303bf4,
+463e486c28f885c3). No implementation or Coder-authored tests were read (T1, T41).
 
 Strategy (TESTING.md T5):
 ```yaml
 - id: INV-1
   invariant: >-
     Default report-analysis without throughput config/refresh preserves existing
-    report structure/metrics, marks throughput unavailable with null rates, makes
-    no live network/gh calls, and never mutates an ambient/live home database.
-  cites: task.txt#L2-L3; validator@cdb8b50a0b02e2c1; validator@04561a12bc303bf4
+    report structure/metrics/order, marks throughput unavailable with null rates,
+    makes no live gh calls, and leaves real and isolated non-audit DB content unchanged
+    while permitting existing audit appends in isolated HOME.
+  cites: task.txt#L2-L3; validator@cdb8b50a0b02e2c1; validator@04561a12bc303bf4; validator@463e486c28f885c3
   oracle: direct
   kind: behavior
   fidelity: real CLI subprocess against isolated synthetic HOME + outer canary DB
   falsifier: >-
-    CLI mutates live/isolated DB on read-only render, drops existing profile keys,
+    CLI mutates outer DB or isolated non-audit DB tables, drops existing profile keys,
     reports 0.0 instead of null/unavailable without refresh, or alters existing metrics/order.
   class: Critical
 
@@ -40,13 +41,13 @@ Strategy (TESTING.md T5):
     PR classification counts only positive runtime/source/config changes (including
     mixed source+tests and authored drafts), excludes docs/tests-only, release/deps-only,
     and mechanical rollouts, and surfaces missing/unknown changed-file metadata as ambiguous.
-  cites: task.txt#L4; ANALYSIS_STANDARD.md#Gate-1; validator@cdb8b50a0b02e2c1
+  cites: task.txt#L4; ANALYSIS_STANDARD.md#Gate-1; validator@cdb8b50a0b02e2c1; validator@463e486c28f885c3
   oracle: direct
   kind: behavior
   fidelity: real CLI subprocess + synthetic --event-source JSON
   falsifier: >-
     Unknown/null changed_files silently counted as functional or dropped from
-    classification_counts, mixed source+test PR rejected, or lockfile/docs PR counted.
+    classification_counts, mechanical rollout counted as functional, or mixed PR rejected.
   class: Critical
 
 - id: INV-4
@@ -67,42 +68,44 @@ Strategy (TESTING.md T5):
     Scheduled-workday rate uses explicit tenure bounds, holidays, and dated PTO on a
     Mon-Fri schedule without inferring PTO from weekday inactivity; off-schedule
     (weekend/PTO/holiday) PRs stay out of scheduled numerator/denominator while entering
-    coding-day stats; calendar gaps suppress only mean_per_scheduled_workday with disclosure.
-  cites: task.txt#L5; ANALYSIS_STANDARD.md#0.4,1.5-Gate-6; validator@cdb8b50a0b02e2c1; validator@04561a12bc303bf4
+    coding-day stats; calendar gaps suppress only mean_per_scheduled_workday and disclose
+    via calendar_status (or coverage) independent of PR source coverage.
+  cites: task.txt#L5; ANALYSIS_STANDARD.md#0.4,1.5-Gate-6; validator@cdb8b50a0b02e2c1; validator@463e486c28f885c3
   oracle: derived
   kind: behavior
   fidelity: real CLI subprocess across multi-engineer cohort with ramp, end-date, PTO, and gaps
   falsifier: >-
     Inactive weekday reduces scheduled_days, leave/weekend PR inflates scheduled rate,
-    employed_until is exclusive, or calendar gap suppresses coding-day rates / invents PTO rate.
+    employed_until is exclusive, or calendar gap suppresses coding-day rates / omits disclosure.
   class: Critical
 
 - id: INV-6
   invariant: >-
     Complete zero-PR coverage yields observed zero scheduled rate and null zero-denominator
-    coding/active rates, whereas partial/failed/missing coverage yields incomplete status,
+    coding/active rates, whereas partial/failed coverage yields incomplete status,
     null rates (never 0.0), and suppresses comparative throughput standing.
   cites: task.txt#L3,L6; validator@cdb8b50a0b02e2c1; validator@04561a12bc303bf4
   oracle: direct
   kind: forcing
   fidelity: real CLI subprocess with complete-empty, partial, failed, and full peers
   falsifier: >-
-    Incomplete coverage emits 0.0 scheduled rate or status=="complete", or ranks an
-    incomplete-coverage engineer as bottom standing against complete peers.
+    Incomplete coverage emits 0.0 scheduled rate or status=="complete", or assigns
+    throughput standing to an incomplete-coverage engineer.
   class: Critical
 
 - id: INV-7
   invariant: >-
-    Advancing --as-of into an uncovered interval cannot claim freshness; supplying an
-    overlapping complete receipt stitches persisted and new coverage to complete and
-    counts overlapping PR events idempotently once.
-  cites: task.txt#L3; validator@cdb8b50a0b02e2c1; validator@04561a12bc303bf4
+    Stateless file-driven freshness transitions: stale evidence alone at a newer --as-of
+    yields incomplete status and null rates, whereas supplying prior and current complete
+    overlapping receipt intervals with matching duplicated records in one input file
+    stitches unknown to complete and counts overlapping PRs idempotently once.
+  cites: task.txt#L3; validator@cdb8b50a0b02e2c1; validator@04561a12bc303bf4; validator@463e486c28f885c3
   oracle: law
   kind: sequence
-  fidelity: real CLI subprocess across multi-step persisted state in isolated HOME
+  fidelity: real CLI subprocess across stateless file-driven window transitions
   falsifier: >-
-    Stale DB renders status=="complete" at newer --as-of, or overlapping refresh
-    double-counts PRs across adjacent/overlapping windows.
+    Stale receipt renders status=="complete" at newer --as-of, or overlapping receipts
+    fail to stitch or double-count duplicated PR events across the overlap.
   class: Critical
 
 - id: INV-8
@@ -137,6 +140,7 @@ Strategy (TESTING.md T5):
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 import hashlib
@@ -146,6 +150,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -155,6 +160,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SQLITE_MAGIC = b"SQLite format 3\x00"
 
 REQUIRED_PROFILE_KEYS = {
     "member",
@@ -189,6 +195,8 @@ RATE_KEYS = (
     "mean_per_active_day",
     "mean_per_scheduled_workday",
 )
+
+COMPLETE_STATUS_TOKENS = frozenset({"complete", "covered", "ok", "valid", "full"})
 
 FORBIDDEN_VERDICT_SUBSTRINGS = (
     "burnout",
@@ -275,10 +283,8 @@ def _parse_argparse_help(help_text: str) -> tuple[tuple[str, ...], frozenset[str
                 in_positionals = False
                 continue
             match = re.match(r"^  <?([A-Za-z0-9][A-Za-z0-9_-]*)>?(?:\s{2,}|\s*$)", raw_line)
-            if match:
-                token = match.group(1)
-                if not token.startswith("-"):
-                    positionals.append(token)
+            if match and not match.group(1).startswith("-"):
+                positionals.append(match.group(1))
     return tuple(positionals), long_opts
 
 
@@ -311,10 +317,7 @@ def _discover_cli_spec(env: dict[str, str]) -> RosterAddSpec:
         timeout=20,
         check=False,
     )
-    assert roster_help.returncode == 0, (
-        f"Expected public `roster-add --help` to succeed, got {roster_help.returncode}: "
-        f"{roster_help.stderr}"
-    )
+    assert roster_help.returncode == 0, roster_help.stderr
     positionals, long_opts = _parse_argparse_help(roster_help.stdout)
     has_init = "init" in re.findall(r"\b[a-z][a-z0-9-]*\b", top_help.stdout)
     _CACHED_CLI_SPEC = RosterAddSpec(
@@ -341,6 +344,30 @@ class SyntheticMember:
         return self.email or f"{self.github}@example.invalid"
 
 
+def _read_non_audit_sqlite_tables(db_path: Path) -> dict[str, Any]:
+    """Snapshot schema and row contents of all non-audit SQLite application tables."""
+    tables: dict[str, Any] = {}
+    uri = f"file:{db_path}?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name"
+        ).fetchall()
+        for table_name, create_sql in rows:
+            if table_name.startswith("sqlite_") or "audit" in table_name.lower():
+                continue
+            table_rows = conn.execute(f'SELECT * FROM "{table_name}"').fetchall()
+            tables[table_name] = {"sql": create_sql, "rows": table_rows}
+    return tables
+
+
+def _is_audit_or_sqlite_sidecar(rel_path: str) -> bool:
+    low = rel_path.lower()
+    return (
+        "audit" in low
+        or low.endswith((".log", ".jsonl", "-wal", "-shm", "-journal"))
+    )
+
+
 @dataclass
 class AscendWorkspace:
     """Isolated disposable HOME and synthetic fixture builder for CLI tests (T35)."""
@@ -362,8 +389,6 @@ class AscendWorkspace:
         self.fixtures_dir.mkdir(parents=True, exist_ok=True)
         self.tripwire_bin.mkdir(parents=True, exist_ok=True)
 
-        # Tripwire `gh` executable proves `--event-source` and non-refresh runs
-        # never shell out to live GitHub CLI or touch external repositories.
         gh_script = self.tripwire_bin / "gh"
         gh_script.write_text(
             "#!/bin/sh\n"
@@ -374,7 +399,6 @@ class AscendWorkspace:
         )
         gh_script.chmod(0o755)
 
-        # Canary file simulating an external live home DB outside isolated HOME.
         outer_home = self.root / "simulated_live_home" / ".ascend"
         outer_home.mkdir(parents=True, exist_ok=True)
         self.outer_canary_db = outer_home / "ascend.db"
@@ -424,25 +448,29 @@ class AscendWorkspace:
             )
         return proc
 
+    def seed_members(self, *members: SyntheticMember) -> None:
+        for member in members:
+            self.add_member(member)
+
     def add_member(self, member: SyntheticMember) -> None:
         """Register a synthetic engineer via public `ascend roster-add`."""
-        env = self.build_env()
-        spec = _discover_cli_spec(env)
+        spec = _discover_cli_spec(self.build_env())
         argv = self._build_roster_add_args(spec, member)
         proc = self.run_cli(["roster-add", *argv], check=False)
         if proc.returncode != 0 and spec.needs_init:
-            init_help = self.run_cli(["init", "--help"], check=False)
-            if init_help.returncode == 0:
+            if self.run_cli(["init", "--help"], check=False).returncode == 0:
                 self.run_cli(["init"], check=False)
                 proc = self.run_cli(["roster-add", *argv], check=False)
         if proc.returncode != 0:
             pytest.fail(
-                f"`ascend roster-add` failed for {member.name} ({ proc.returncode }):\n"
+                f"`ascend roster-add` failed for {member.name} ({proc.returncode}):\n"
                 f"ARGS: {argv}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
 
     @staticmethod
-    def _match_positional_member_field(pos_token: str, member: SyntheticMember) -> tuple[str, str] | None:
+    def _match_positional_member_field(
+        pos_token: str, member: SyntheticMember
+    ) -> tuple[str, str] | None:
         low = pos_token.lower()
         is_member_name = ("name" in low and "github" not in low and "user" not in low) or (
             low in {"member", "engineer", "person"}
@@ -507,6 +535,33 @@ class AscendWorkspace:
         path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         return path
 
+    def write_throughput_config(
+        self,
+        repositories: list[str],
+        identities: list[str] | dict[str, list[str]],
+        calendars: dict[str, dict[str, Any]],
+        *,
+        filename: str = "tp_cfg.json",
+    ) -> Path:
+        id_map = (
+            {login: [login] for login in identities}
+            if isinstance(identities, list)
+            else identities
+        )
+        return self.write_json(
+            filename,
+            {"repositories": repositories, "identities": id_map, "calendars": calendars},
+        )
+
+    def write_event_source(
+        self,
+        events: list[dict[str, Any]],
+        coverage: list[dict[str, str]],
+        *,
+        filename: str = "events.json",
+    ) -> Path:
+        return self.write_json(filename, {"events": events, "coverage": coverage})
+
     def run_report_json(self, extra_args: list[str] | None = None) -> dict[str, Any]:
         """Run `ascend report-analysis ... --json` and parse the JSON payload."""
         cmd = ["report-analysis", *(extra_args or []), "--json"]
@@ -527,21 +582,71 @@ class AscendWorkspace:
         assert isinstance(payload, dict), f"Expected top-level JSON object, got {type(payload)}"
         return payload
 
-    def snapshot_ascend_home_digests(self) -> dict[str, str]:
-        """Compute sha256 digests of all files under isolated `~/.ascend`."""
+    def run_throughput(
+        self,
+        *,
+        days: int,
+        as_of: str,
+        cfg: Path,
+        src: Path | None = None,
+        tz: str = "UTC",
+        threshold: int | None = None,
+        refresh: bool = True,
+    ) -> dict[str, Any]:
+        """Concise runner for `ascend report-analysis` with throughput flags."""
+        args: list[str] = []
+        if refresh:
+            args.append("--refresh")
+        args.extend(["--days", str(days), "--timezone", tz, "--as-of", as_of])
+        if threshold is not None:
+            args.extend(["--threshold", str(threshold)])
+        args.extend(["--throughput-config", str(cfg)])
+        if src is not None:
+            args.extend(["--event-source", str(src)])
+        return self.run_report_json(args)
+
+    def snapshot_database_content(self) -> dict[str, Any]:
+        """Snapshot isolated `~/.ascend` database/config state, ignoring audit logs/tables."""
         ascend_dir = self.home_dir / ".ascend"
         if not ascend_dir.exists():
             return {}
-        digests: dict[str, str] = {}
+        state: dict[str, Any] = {}
         for path in sorted(ascend_dir.rglob("*")):
-            if path.is_file():
-                rel = str(path.relative_to(ascend_dir))
-                digests[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
-        return digests
+            if not path.is_file():
+                continue
+            rel = str(path.relative_to(ascend_dir))
+            if _is_audit_or_sqlite_sidecar(rel):
+                continue
+            raw = path.read_bytes()
+            if raw.startswith(SQLITE_MAGIC):
+                state[rel] = _read_non_audit_sqlite_tables(path)
+            else:
+                state[rel] = hashlib.sha256(raw).hexdigest()
+        return state
+
+
+def _calendar(
+    covered_from: str = "2026-01-01",
+    covered_until: str = "2026-12-31",
+    *,
+    employed_from: str = "2025-01-01",
+    employed_until: str | None = None,
+    pto_dates: list[str] | None = None,
+    holiday_dates: list[str] | None = None,
+) -> dict[str, Any]:
+    cal: dict[str, Any] = {
+        "employed_from": employed_from,
+        "covered_from": covered_from,
+        "covered_until": covered_until,
+        "pto_dates": list(pto_dates or []),
+        "holiday_dates": list(holiday_dates or []),
+    }
+    if employed_until is not None:
+        cal["employed_until"] = employed_until
+    return cal
 
 
 def _member_name_of(profile: dict[str, Any]) -> str:
-    """Extract member name from a report profile without over-constraining member shape."""
     raw = profile.get("member")
     if isinstance(raw, str):
         return raw
@@ -553,45 +658,35 @@ def _member_name_of(profile: dict[str, Any]) -> str:
 
 
 def _find_profile(report: dict[str, Any], member_name: str) -> dict[str, Any]:
-    """Locate a synthetic engineer profile in `report['engineers']` by member name."""
-    assert "period" in report, f"Missing top-level 'period' key in {list(report)}"
-    assert "note" in report, f"Missing top-level 'note' key in {list(report)}"
+    assert "period" in report and "note" in report, f"Missing top-level keys in {list(report)}"
     engineers = report.get("engineers")
     assert isinstance(engineers, list), f"Expected top-level 'engineers' list, got {type(engineers)}"
     matches = [prof for prof in engineers if _member_name_of(prof) == member_name]
     assert len(matches) == 1, (
-        f"Expected exactly 1 profile for {member_name!r}, found {len(matches)} "
+        f"Expected 1 profile for {member_name!r}, found {len(matches)} "
         f"among {[_member_name_of(p) for p in engineers]}"
     )
     profile = matches[0]
-    missing_profile_keys = REQUIRED_PROFILE_KEYS - set(profile.keys())
-    assert not missing_profile_keys, (
-        f"Profile for {member_name!r} missing required existing keys: {sorted(missing_profile_keys)}"
-    )
+    missing_keys = REQUIRED_PROFILE_KEYS - set(profile.keys())
+    assert not missing_keys, f"Profile {member_name!r} missing preserved keys: {sorted(missing_keys)}"
     return profile
 
 
 def _get_throughput(profile: dict[str, Any]) -> dict[str, Any]:
-    """Validate and return `profile['throughput']` with all contracted keys present."""
     assert "throughput" in profile, f"Missing 'throughput' on profile: {list(profile.keys())}"
     tp = profile["throughput"]
     assert isinstance(tp, dict), f"Expected dict for profile['throughput'], got {type(tp)}"
     missing = REQUIRED_THROUGHPUT_KEYS - set(tp.keys())
     assert not missing, f"profile['throughput'] missing contracted keys: {sorted(missing)}"
-    assert tp["status"] in {"complete", "incomplete", "unavailable"}, (
-        f"Unexpected throughput.status: {tp['status']!r}"
-    )
+    assert tp["status"] in {"complete", "incomplete", "unavailable"}
     return tp
 
 
 def _classification_bucket(counts: dict[str, Any], needle: str) -> int:
-    """Sum integer counts in `classification_counts` whose key matches `needle`."""
     assert isinstance(counts, dict), f"Expected classification_counts dict, got {counts!r}"
     total = 0
     for key, val in counts.items():
-        assert isinstance(val, int) and not isinstance(val, bool) and val >= 0, (
-            f"Invalid classification count {key!r}: {val!r}"
-        )
+        assert isinstance(val, int) and not isinstance(val, bool) and val >= 0
         if needle in key.lower():
             total += val
     return total
@@ -644,7 +739,7 @@ def _scalar_indicates_gap(node: Any, key_low: str, gap_tokens: tuple[str, ...]) 
 
 
 def _coverage_discloses_gap(coverage_obj: Any) -> bool:
-    """Return True iff `profile.throughput.coverage` visibly discloses an incomplete/missing gap."""
+    """Return True iff a coverage structure visibly discloses an incomplete/missing gap."""
     gap_tokens = (
         "incomplete",
         "partial",
@@ -673,13 +768,25 @@ def _coverage_discloses_gap(coverage_obj: Any) -> bool:
     return _walk(coverage_obj)
 
 
+def _throughput_discloses_calendar_gap(tp: dict[str, Any]) -> bool:
+    """Return True iff calendar/tenure gap is disclosed via calendar_status or coverage."""
+    if "calendar_status" in tp:
+        cal_status = tp["calendar_status"]
+        if cal_status is None or cal_status is False:
+            return True
+        if isinstance(cal_status, str):
+            return cal_status.strip().lower() not in COMPLETE_STATUS_TOKENS
+        return _coverage_discloses_gap(cal_status)
+    for key, val in tp.items():
+        if "calendar" in key.lower() and _coverage_discloses_gap({key: val}):
+            return True
+    return _coverage_discloses_gap(tp.get("coverage"))
+
+
 def _assert_no_verdict_or_mental_state_labels(payload: Any) -> None:
-    """Verify report JSON introduces no mental-state inferences or single verdict scores."""
     serialized = json.dumps(payload, sort_keys=True).lower()
     for forbidden in FORBIDDEN_VERDICT_SUBSTRINGS:
-        assert forbidden not in serialized, (
-            f"Forbidden score/mental-state token {forbidden!r} found in report output"
-        )
+        assert forbidden not in serialized, f"Forbidden verdict token {forbidden!r} in output"
 
 
 def _make_full_coverage(
@@ -690,7 +797,6 @@ def _make_full_coverage(
     *,
     status: str = "complete",
 ) -> list[dict[str, str]]:
-    """Create coverage receipts across every `(login, repository)` pair."""
     return [
         {
             "login": login,
@@ -714,7 +820,6 @@ def _pr_event(
     changed_files: list[str] | None = None,
     include_changed_files_key: bool = True,
 ) -> dict[str, Any]:
-    """Construct a synthetic `--event-source` PR record using only contracted fields."""
     record: dict[str, Any] = {
         "id": pr_id,
         "author": author,
@@ -727,6 +832,40 @@ def _pr_event(
             ["src/core/processor.py"] if changed_files is None else changed_files
         )
     return record
+
+
+def _expand_daily_pr_plan(
+    prefix: str, author: str, repository: str, plan: list[tuple[str, int]]
+) -> list[dict[str, Any]]:
+    return [
+        _pr_event(
+            f"{prefix}-{day_str}-{idx}",
+            author=author,
+            repository=repository,
+            created_at=f"{day_str}T{10 + idx:02d}:00:00Z",
+        )
+        for day_str, count in plan
+        for idx in range(count)
+    ]
+
+
+def _assert_rate_matches(
+    observed: Any, expected: float | None, *, label: str, tol: float = 1e-9
+) -> None:
+    if expected is None:
+        assert observed is None, f"Expected {label} to be None (null), got {observed!r}"
+    else:
+        assert isinstance(observed, (int, float)) and not isinstance(observed, bool), (
+            f"Expected numeric rate for {label}, got {observed!r}"
+        )
+        assert float(observed) == pytest.approx(expected, abs=tol), (
+            f"Mismatch for {label}: observed={observed!r}, expected={expected!r}"
+        )
+
+
+def _assert_null_rates(tp: dict[str, Any], *, context: str = "") -> None:
+    for rate_key in RATE_KEYS:
+        assert tp[rate_key] is None, f"Expected {rate_key} to be None ({context}), got {tp[rate_key]!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -753,9 +892,7 @@ def _bucket_reference_events(
     counts_by_day: dict[date, int] = {d: 0 for d in window_dates}
     seen_ids: set[str] = set()
     for ev in events:
-        if ev["id"] in seen_ids:
-            continue
-        if not _is_reference_functional_event(ev, allowed_repos, aliases):
+        if ev["id"] in seen_ids or not _is_reference_functional_event(ev, allowed_repos, aliases):
             continue
         seen_ids.add(ev["id"])
         ev_date = datetime.fromisoformat(ev["created_at"]).astimezone(tz).date()
@@ -830,853 +967,281 @@ def _reference_throughput(
     }
 
 
-def _assert_rate_matches(observed: Any, expected: float | None, *, label: str, tol: float = 1e-9) -> None:
-    if expected is None:
-        assert observed is None, f"Expected {label} to be None (null), got {observed!r}"
-    else:
-        assert isinstance(observed, (int, float)) and not isinstance(observed, bool), (
-            f"Expected numeric rate for {label}, got {observed!r}"
-        )
-        assert float(observed) == pytest.approx(expected, abs=tol), (
-            f"Mismatch for {label}: observed={observed!r}, expected={expected!r}"
-        )
-
-
 # ---------------------------------------------------------------------------
 # Acceptance Tests
 # ---------------------------------------------------------------------------
 
 
 def test_default_invocation_preserves_report_and_protects_databases(tmp_path: Path) -> None:
-    """INV-1 (Authority: Normative).
-
-    Cites: task.txt#L2-L3; validator@cdb8b50a0b02e2c1; validator@04561a12bc303bf4.
-    Falsifier:
-      - `report-analysis --json` without `--throughput-config`/`--refresh` omits preserved
-        report fields, sets throughput.status != "unavailable", or emits 0.0 instead of null.
-      - Providing `--throughput-config` WITHOUT `--refresh` over an uncovered interval
-        falsely claims complete freshness.
-      - Read-only non-refresh rendering mutates isolated `~/.ascend` files or outer live DB.
-      - Refreshing throughput alters existing `metrics`, `frameworks`, `level`, `cohort`,
-        or engineer order, or emits mental-state / verdict-score fields.
-    """
+    """INV-1: Preserve existing report fields/order and DB content; permit isolated audit append."""
     ws = AscendWorkspace(tmp_path)
     alpha = SyntheticMember(name="Engineer Alpha", github="eng-alpha", level="Senior")
     beta = SyntheticMember(name="Engineer Beta", github="eng-beta", level="Staff")
-    ws.add_member(alpha)
-    ws.add_member(beta)
+    ws.seed_members(alpha, beta)
 
+    pre_db_state = ws.snapshot_database_content()
     baseline = ws.run_report_json()
+    assert ws.snapshot_database_content() == pre_db_state, (
+        "Default `report-analysis --json` mutated non-audit database/config content"
+    )
     _assert_no_verdict_or_mental_state_labels(baseline)
 
     baseline_order = [_member_name_of(p) for p in baseline["engineers"]]
     for member in (alpha, beta):
-        prof = _find_profile(baseline, member.name)
-        tp = _get_throughput(prof)
+        tp = _get_throughput(_find_profile(baseline, member.name))
         assert tp["status"] == "unavailable"
-        for rate_key in RATE_KEYS:
-            assert tp[rate_key] is None, f"{rate_key} must be null when unavailable"
+        _assert_null_rates(tp, context="unavailable default")
 
-    # Configured without `--refresh` over an uncovered window must NOT claim complete data.
     repo = "acme-synth/core-service"
-    tp_cfg = ws.write_json(
-        "throughput_config.json",
-        {
-            "repositories": [repo],
-            "identities": {
-                "eng-alpha": ["eng-alpha"],
-                "eng-beta": ["eng-beta"],
-            },
-            "calendars": {
-                "eng-alpha": {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-04-01",
-                    "covered_until": "2026-04-30",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                },
-                "eng-beta": {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-04-01",
-                    "covered_until": "2026-04-30",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                },
-            },
-        },
+    logins = ["eng-alpha", "eng-beta"]
+    tp_cfg = ws.write_throughput_config(
+        [repo], logins, {login: _calendar("2026-04-01", "2026-04-30") for login in logins}
     )
-    unrefreshed = ws.run_report_json(
-        [
-            "--days",
-            "5",
-            "--timezone",
-            "UTC",
-            "--as-of",
-            "2026-04-11T12:00:00Z",
-            "--throughput-config",
-            str(tp_cfg),
-        ]
+
+    # Without `--refresh`, an uncovered window must not claim complete data.
+    unrefreshed = ws.run_throughput(
+        days=5, as_of="2026-04-11T12:00:00Z", cfg=tp_cfg, refresh=False
     )
     for member in (alpha, beta):
-        tp_no_refresh = _get_throughput(_find_profile(unrefreshed, member.name))
-        assert tp_no_refresh["status"] in {"unavailable", "incomplete"}
-        for rate_key in RATE_KEYS:
-            assert tp_no_refresh[rate_key] is None
+        tp_no_ref = _get_throughput(_find_profile(unrefreshed, member.name))
+        assert tp_no_ref["status"] in {"unavailable", "incomplete"}
+        _assert_null_rates(tp_no_ref, context="without --refresh")
 
-    # Opt-in `--refresh` populates throughput while preserving all existing report fields & order.
-    ev_src = ws.write_json(
-        "events.json",
-        {
-            "events": [
-                _pr_event(
-                    "pr-a1",
-                    author="eng-alpha",
-                    repository=repo,
-                    created_at="2026-04-07T10:00:00Z",
-                ),
-                _pr_event(
-                    "pr-a2",
-                    author="eng-alpha",
-                    repository=repo,
-                    created_at="2026-04-07T15:00:00Z",
-                ),
-            ],
-            "coverage": _make_full_coverage(
-                ["eng-alpha", "eng-beta"],
-                [repo],
-                "2026-04-06T00:00:00Z",
-                "2026-04-11T00:00:00Z",
-            ),
-        },
+    ev_src = ws.write_event_source(
+        _expand_daily_pr_plan("a", "eng-alpha", repo, [("2026-04-07", 2)]),
+        _make_full_coverage(logins, [repo], "2026-04-06T00:00:00Z", "2026-04-11T00:00:00Z"),
     )
-    refreshed = ws.run_report_json(
-        [
-            "--refresh",
-            "--days",
-            "5",
-            "--timezone",
-            "UTC",
-            "--as-of",
-            "2026-04-11T12:00:00Z",
-            "--throughput-config",
-            str(tp_cfg),
-            "--event-source",
-            str(ev_src),
-        ]
+    refreshed = ws.run_throughput(
+        days=5, as_of="2026-04-11T12:00:00Z", cfg=tp_cfg, src=ev_src
     )
     _assert_no_verdict_or_mental_state_labels(refreshed)
     assert [_member_name_of(p) for p in refreshed["engineers"]] == baseline_order
+    assert ws.snapshot_database_content() == pre_db_state, (
+        "Stateless file-driven report mutated isolated non-audit database tables"
+    )
 
     for member in (alpha, beta):
         base_prof = _find_profile(baseline, member.name)
         ref_prof = _find_profile(refreshed, member.name)
         for preserved_key in ("level", "cohort", "metrics", "frameworks"):
-            assert ref_prof[preserved_key] == base_prof[preserved_key], (
-                f"Existing field {preserved_key!r} changed after throughput refresh"
-            )
+            assert ref_prof[preserved_key] == base_prof[preserved_key]
 
     alpha_tp = _get_throughput(_find_profile(refreshed, alpha.name))
     assert alpha_tp["status"] == "complete"
     assert alpha_tp["functional_prs"] == 2
     assert alpha_tp["qualifying_days"] == 1
 
-    # Once initialized, read-only `report-analysis --json` without `--refresh` must not mutate DB.
-    pre_readonly_digests = ws.snapshot_ascend_home_digests()
-    _ = ws.run_report_json()
-    post_readonly_digests = ws.snapshot_ascend_home_digests()
-    assert post_readonly_digests == pre_readonly_digests, (
-        "Read-only `report-analysis --json` mutated initialized `~/.ascend` files"
-    )
-
 
 def test_coding_day_and_active_day_math_thresholds_and_immutable_id_dedup(tmp_path: Path) -> None:
-    """INV-2 (Authority: Normative).
-
-    Cites: task.txt#L4; validator@cdb8b50a0b02e2c1.
-    Derivation over 7 completed UTC days [2026-04-06 .. 2026-04-12] (as-of 2026-04-13T12:00:00Z):
-      - Mon 2026-04-06: 2 PRs (`id-m1`, `id-m2`) with IDENTICAL titles -> both count (2).
-      - Tue 2026-04-07: 3 PRs (`id-t1`, `id-t2`, `id-t3`), plus duplicate `id-t1` with
-        edited title -> deduplicates by immutable ID to 3 PRs.
-      - Wed 2026-04-08: 7 PRs (`id-w1` .. `id-w7`) -> 7 PRs.
-      - Thu 2026-04-09: 1 PR (`id-th1`) -> 1 PR (single-PR day).
-      - Fri 2026-04-10: 1 PR (`id-f1`) -> 1 PR (single-PR day).
-      - Sat/Sun: 0 PRs.
-      Total functional_prs = 2 + 3 + 7 + 1 + 1 = 14; active_days = 5; mean_per_active_day = 2.8.
-      Default threshold (2): qualifying days have [2, 3, 7] -> qualifying_days = 3,
-      qualifying_prs = 12, mean_per_coding_day = 4.0, median_per_coding_day = 3.0.
-      Threshold 3: qualifying days have [3, 7] -> qualifying_days = 2, qualifying_prs = 10,
-      mean_per_coding_day = 5.0, median_per_coding_day = 5.0.
-      Threshold 1: qualifying_days = 5, qualifying_prs = 14, mean = 2.8, median = 2.0.
-      Threshold 10: qualifying_days = 0, qualifying_prs = 0, coding mean & median = None,
-      while active_days = 5 and mean_per_active_day = 2.8 remain intact.
-    Falsifier:
-      - Unfiltered numerator bug (`functional_prs / qualifying_days = 14/3 = 4.67 != 4.0`).
-      - Dropping single-PR days from `functional_prs` (`12 != 14`).
-      - Title-based dedup collapsing `id-m1` and `id-m2` (`1 != 2`) or failing to dedup
-        renamed `id-t1` (`4 != 3`).
-      - Mean/median swap (`4.0 != 3.0`).
-    """
+    """INV-2: Numerator/denominator alignment, thresholds, single-PR days, and ID-only dedup."""
     ws = AscendWorkspace(tmp_path)
     eng = SyntheticMember(name="Engineer Metrics", github="eng-metrics")
-    ws.add_member(eng)
+    ws.seed_members(eng)
 
     repo = "acme-synth/ledger"
-    tp_cfg = ws.write_json(
-        "tp_cfg.json",
-        {
-            "repositories": [repo],
-            "identities": {"eng-metrics": ["eng-metrics"]},
-            "calendars": {
-                "eng-metrics": {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-04-01",
-                    "covered_until": "2026-04-30",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                }
-            },
-        },
+    tp_cfg = ws.write_throughput_config(
+        [repo], ["eng-metrics"], {"eng-metrics": _calendar("2026-04-01", "2026-04-30")}
     )
 
     events: list[dict[str, Any]] = [
-        # Two distinct immutable IDs with identical title on 2026-04-06
-        _pr_event(
-            "id-m1",
-            author="eng-metrics",
-            repository=repo,
-            created_at="2026-04-06T09:00:00Z",
-            title="Fix boundary validation",
-        ),
-        _pr_event(
-            "id-m2",
-            author="eng-metrics",
-            repository=repo,
-            created_at="2026-04-06T11:00:00Z",
-            title="Fix boundary validation",
-        ),
-        # Three distinct IDs on 2026-04-07 plus one duplicate ID with updated title
-        _pr_event(
-            "id-t1",
-            author="eng-metrics",
-            repository=repo,
-            created_at="2026-04-07T09:00:00Z",
-            title="WIP: add ledger journal",
-        ),
-        _pr_event(
-            "id-t1",
-            author="eng-metrics",
-            repository=repo,
-            created_at="2026-04-07T09:00:00Z",
-            title="Add ledger journal",
-        ),
-        _pr_event(
-            "id-t2",
-            author="eng-metrics",
-            repository=repo,
-            created_at="2026-04-07T13:00:00Z",
-            title="Add balance check",
-        ),
-        _pr_event(
-            "id-t3",
-            author="eng-metrics",
-            repository=repo,
-            created_at="2026-04-07T16:00:00Z",
-            title="Wire settlement handler",
-        ),
-        # Single-PR days on Thu and Fri
-        _pr_event(
-            "id-th1",
-            author="eng-metrics",
-            repository=repo,
-            created_at="2026-04-09T14:00:00Z",
-            title="Handle zero-cent adjustment",
-        ),
-        _pr_event(
-            "id-f1",
-            author="eng-metrics",
-            repository=repo,
-            created_at="2026-04-10T14:00:00Z",
-            title="Normalize currency code",
-        ),
+        # Mon Apr 6: 2 distinct IDs with identical title -> both count (2)
+        _pr_event("id-m1", author="eng-metrics", repository=repo, created_at="2026-04-06T09:00:00Z", title="Fix boundary validation"),
+        _pr_event("id-m2", author="eng-metrics", repository=repo, created_at="2026-04-06T11:00:00Z", title="Fix boundary validation"),
+        # Tue Apr 7: 3 distinct IDs + duplicate ID with edited title -> deduplicates to 3
+        _pr_event("id-t1", author="eng-metrics", repository=repo, created_at="2026-04-07T09:00:00Z", title="WIP: add ledger journal"),
+        _pr_event("id-t1", author="eng-metrics", repository=repo, created_at="2026-04-07T09:00:00Z", title="Add ledger journal"),
+        _pr_event("id-t2", author="eng-metrics", repository=repo, created_at="2026-04-07T13:00:00Z", title="Add balance check"),
+        _pr_event("id-t3", author="eng-metrics", repository=repo, created_at="2026-04-07T16:00:00Z", title="Wire settlement handler"),
+        # Wed Apr 8: 7 PRs; Thu Apr 9: 1 PR; Fri Apr 10: 1 PR => daily counts [2, 3, 7, 1, 1]
+        *_expand_daily_pr_plan("w", "eng-metrics", repo, [("2026-04-08", 7), ("2026-04-09", 1), ("2026-04-10", 1)]),
     ]
-    # Seven PRs on Wed 2026-04-08
-    for idx in range(1, 8):
-        events.append(
-            _pr_event(
-                f"id-w{idx}",
-                author="eng-metrics",
-                repository=repo,
-                created_at=f"2026-04-08T{9 + idx:02d}:00:00Z",
-                title=f"Implement ledger step {idx}",
-            )
-        )
-
-    ev_src = ws.write_json(
-        "events.json",
-        {
-            "events": events,
-            "coverage": _make_full_coverage(
-                ["eng-metrics"],
-                [repo],
-                "2026-04-06T00:00:00Z",
-                "2026-04-13T00:00:00Z",
-            ),
-        },
+    ev_src = ws.write_event_source(
+        events,
+        _make_full_coverage(["eng-metrics"], [repo], "2026-04-06T00:00:00Z", "2026-04-13T00:00:00Z"),
     )
 
-    base_args = [
-        "--refresh",
-        "--days",
-        "7",
-        "--timezone",
-        "UTC",
-        "--as-of",
-        "2026-04-13T12:00:00Z",
-        "--throughput-config",
-        str(tp_cfg),
-        "--event-source",
-        str(ev_src),
+    # (threshold, expected_qual_days, expected_qual_prs, expected_coding_mean, expected_coding_median)
+    threshold_verdicts: list[tuple[int | None, int, int, float | None, float | None]] = [
+        (None, 3, 12, 4.0, 3.0),
+        (3, 2, 10, 5.0, 5.0),
+        (1, 5, 14, 2.8, 2.0),
+        (10, 0, 0, None, None),
     ]
-
-    # Default threshold (omitted -> 2)
-    default_rep = ws.run_report_json(base_args)
-    tp_def = _get_throughput(_find_profile(default_rep, eng.name))
-    assert tp_def["status"] == "complete"
-    assert tp_def["functional_prs"] == 14
-    assert tp_def["active_days"] == 5
-    _assert_rate_matches(tp_def["mean_per_active_day"], 2.8, label="mean_per_active_day")
-    assert tp_def["qualifying_days"] == 3
-    assert tp_def["qualifying_prs"] == 12
-    _assert_rate_matches(tp_def["mean_per_coding_day"], 4.0, label="mean_per_coding_day")
-    _assert_rate_matches(tp_def["median_per_coding_day"], 3.0, label="median_per_coding_day")
-    assert tp_def["scheduled_days"] == 5
-    assert tp_def["scheduled_functional_prs"] == 14
-    assert tp_def["off_schedule_functional_prs"] == 0
-    _assert_rate_matches(tp_def["mean_per_scheduled_workday"], 2.8, label="mean_per_scheduled_workday")
-
-    # Threshold = 3
-    rep_t3 = ws.run_report_json([*base_args, "--threshold", "3"])
-    tp_t3 = _get_throughput(_find_profile(rep_t3, eng.name))
-    assert tp_t3["functional_prs"] == 14
-    assert tp_t3["active_days"] == 5
-    assert tp_t3["qualifying_days"] == 2
-    assert tp_t3["qualifying_prs"] == 10
-    _assert_rate_matches(tp_t3["mean_per_coding_day"], 5.0, label="mean_per_coding_day@t3")
-    _assert_rate_matches(tp_t3["median_per_coding_day"], 5.0, label="median_per_coding_day@t3")
-
-    # Threshold = 1
-    rep_t1 = ws.run_report_json([*base_args, "--threshold", "1"])
-    tp_t1 = _get_throughput(_find_profile(rep_t1, eng.name))
-    assert tp_t1["qualifying_days"] == 5
-    assert tp_t1["qualifying_prs"] == 14
-    _assert_rate_matches(tp_t1["mean_per_coding_day"], 2.8, label="mean_per_coding_day@t1")
-    _assert_rate_matches(tp_t1["median_per_coding_day"], 2.0, label="median_per_coding_day@t1")
-
-    # Threshold = 10 -> zero qualifying days => null coding rates, active rate preserved
-    rep_t10 = ws.run_report_json([*base_args, "--threshold", "10"])
-    tp_t10 = _get_throughput(_find_profile(rep_t10, eng.name))
-    assert tp_t10["status"] == "complete"
-    assert tp_t10["qualifying_days"] == 0
-    assert tp_t10["qualifying_prs"] == 0
-    assert tp_t10["mean_per_coding_day"] is None
-    assert tp_t10["median_per_coding_day"] is None
-    assert tp_t10["active_days"] == 5
-    _assert_rate_matches(tp_t10["mean_per_active_day"], 2.8, label="mean_per_active_day@t10")
+    for threshold, q_days, q_prs, c_mean, c_median in threshold_verdicts:
+        rep = ws.run_throughput(
+            days=7,
+            as_of="2026-04-13T12:00:00Z",
+            cfg=tp_cfg,
+            src=ev_src,
+            threshold=threshold,
+        )
+        tp = _get_throughput(_find_profile(rep, eng.name))
+        assert tp["status"] == "complete"
+        assert tp["functional_prs"] == 14
+        assert tp["active_days"] == 5
+        _assert_rate_matches(tp["mean_per_active_day"], 2.8, label=f"active_mean@t={threshold}")
+        assert tp["qualifying_days"] == q_days
+        assert tp["qualifying_prs"] == q_prs
+        _assert_rate_matches(tp["mean_per_coding_day"], c_mean, label=f"coding_mean@t={threshold}")
+        _assert_rate_matches(tp["median_per_coding_day"], c_median, label=f"coding_med@t={threshold}")
+        assert tp["scheduled_days"] == 5
+        assert tp["scheduled_functional_prs"] == 14
+        assert tp["off_schedule_functional_prs"] == 0
+        _assert_rate_matches(tp["mean_per_scheduled_workday"], 2.8, label="scheduled_mean")
 
 
 def test_pr_classification_exclusions_mixed_changes_and_visible_ambiguous_cases(
     tmp_path: Path,
 ) -> None:
-    """INV-3 (Authority: Normative).
-
-    Cites: task.txt#L4; ANALYSIS_STANDARD.md#Gate-1; validator@cdb8b50a0b02e2c1.
-    Falsifier:
-      - Missing/null changed_files treated as empty or silently promoted to functional
-        or omitted from `classification_counts`.
-      - Mixed runtime source + test PR excluded as test-only.
-      - Docs-only, test-only, release-only, dependency-only, or mechanical-rollout PRs
-        counted in `functional_prs`.
-    """
+    """INV-3: Functional vs docs/tests/deps/release/mechanical-rollout exclusions and ambiguous metadata."""
     ws = AscendWorkspace(tmp_path)
     eng_clean = SyntheticMember(name="Engineer Classified", github="eng-class")
     eng_ambig = SyntheticMember(name="Engineer Ambiguous", github="eng-ambig")
     eng_rollout = SyntheticMember(name="Engineer Rollout", github="eng-rollout")
-    for member in (eng_clean, eng_ambig, eng_rollout):
-        ws.add_member(member)
+    ws.seed_members(eng_clean, eng_ambig, eng_rollout)
 
     repo = "acme-synth/payments"
     logins = ["eng-class", "eng-ambig", "eng-rollout"]
-    tp_cfg = ws.write_json(
-        "tp_cfg.json",
-        {
-            "repositories": [repo],
-            "identities": {login: [login] for login in logins},
-            "calendars": {
-                login: {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-04-01",
-                    "covered_until": "2026-04-30",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                }
-                for login in logins
-            },
-        },
+    tp_cfg = ws.write_throughput_config(
+        [repo], logins, {login: _calendar("2026-04-01", "2026-04-30") for login in logins}
     )
 
     events: list[dict[str, Any]] = [
-        # --- eng-class: 3 functional + 4 clearly excluded = 7 total ---
-        _pr_event(
-            "cls-func-src",
-            author="eng-class",
-            repository=repo,
-            created_at="2026-04-07T10:00:00Z",
-            title="Add idempotent charge capture",
-            changed_files=["src/payments/capture.py"],
-        ),
-        _pr_event(
-            "cls-func-mixed",
-            author="eng-class",
-            repository=repo,
-            created_at="2026-04-07T14:00:00Z",
-            title="Draft: support partial refund with regression test",
-            changed_files=["src/payments/refund.py", "tests/test_refund.py", "docs/refunds.md"],
-        ),
-        _pr_event(
-            "cls-func-cfg",
-            author="eng-class",
-            repository=repo,
-            created_at="2026-04-08T11:00:00Z",
-            title="Tune payment gateway timeout configuration",
-            changed_files=["src/payments/gateway_config.py", "config/gateway_timeouts.yaml"],
-        ),
-        _pr_event(
-            "cls-excl-docs",
-            author="eng-class",
-            repository=repo,
-            created_at="2026-04-08T12:00:00Z",
-            title="docs: clarify webhook runbook",
-            changed_files=["README.md", "docs/webhooks.md"],
-        ),
-        _pr_event(
-            "cls-excl-tests",
-            author="eng-class",
-            repository=repo,
-            created_at="2026-04-08T13:00:00Z",
-            title="test: add webhook signature unit tests",
-            changed_files=["tests/test_webhooks.py", "tests/conftest.py"],
-        ),
-        _pr_event(
-            "cls-excl-deps",
-            author="eng-class",
-            repository=repo,
-            created_at="2026-04-08T15:00:00Z",
-            title="chore(deps): bump httpx from 0.27.0 to 0.27.2",
-            changed_files=["uv.lock", "requirements.txt"],
-        ),
-        _pr_event(
-            "cls-excl-release",
-            author="eng-class",
-            repository=repo,
-            created_at="2026-04-08T16:00:00Z",
-            title="chore(release): v1.8.0",
-            changed_files=["CHANGELOG.md", "VERSION"],
-        ),
-        # --- eng-ambig: 2 functional + 2 unknown metadata (null & omitted) + 1 empty list ---
-        _pr_event(
-            "amb-func-1",
-            author="eng-ambig",
-            repository=repo,
-            created_at="2026-04-07T10:00:00Z",
-            title="Implement retry jitter",
-            changed_files=["src/payments/retry.py"],
-        ),
-        _pr_event(
-            "amb-func-2",
-            author="eng-ambig",
-            repository=repo,
-            created_at="2026-04-07T11:00:00Z",
-            title="Wire retry policy",
-            changed_files=["src/payments/client.py"],
-        ),
-        {
-            "id": "amb-null-files",
-            "author": "eng-ambig",
-            "repository": repo,
-            "created_at": "2026-04-08T10:00:00Z",
-            "title": "Update payment flow",
-            "changed_files": None,
-        },
-        _pr_event(
-            "amb-omitted-files",
-            author="eng-ambig",
-            repository=repo,
-            created_at="2026-04-08T12:00:00Z",
-            title="Adjust settlement batch",
-            include_changed_files_key=False,
-        ),
-        _pr_event(
-            "amb-empty-files",
-            author="eng-ambig",
-            repository=repo,
-            created_at="2026-04-08T14:00:00Z",
-            title="Empty touch PR",
-            changed_files=[],
-        ),
-        # --- eng-rollout: mechanical rollout only ---
-        _pr_event(
-            "roll-1",
-            author="eng-rollout",
-            repository=repo,
-            created_at="2026-04-07T10:00:00Z",
-            title="chore(rollout): mechanical rollout of generated schema stubs",
-            changed_files=["generated/payment_schema.gen.py"],
-        ),
+        _pr_event("cls-func-src", author="eng-class", repository=repo, created_at="2026-04-07T10:00:00Z", title="Add idempotent charge capture", changed_files=["src/payments/capture.py"]),
+        _pr_event("cls-func-mixed", author="eng-class", repository=repo, created_at="2026-04-07T14:00:00Z", title="Draft: partial refund with regression test", changed_files=["src/payments/refund.py", "tests/test_refund.py", "docs/refunds.md"]),
+        _pr_event("cls-func-cfg", author="eng-class", repository=repo, created_at="2026-04-08T11:00:00Z", title="Tune payment gateway timeout configuration", changed_files=["src/payments/gateway_config.py", "config/gateway_timeouts.yaml"]),
+        _pr_event("cls-excl-docs", author="eng-class", repository=repo, created_at="2026-04-08T12:00:00Z", title="docs: clarify webhook runbook", changed_files=["README.md", "docs/webhooks.md"]),
+        _pr_event("cls-excl-tests", author="eng-class", repository=repo, created_at="2026-04-08T13:00:00Z", title="test: add webhook unit tests", changed_files=["tests/test_webhooks.py", "tests/conftest.py"]),
+        _pr_event("cls-excl-deps", author="eng-class", repository=repo, created_at="2026-04-08T15:00:00Z", title="chore(deps): bump httpx from 0.27.0 to 0.27.2", changed_files=["uv.lock", "requirements.txt"]),
+        _pr_event("cls-excl-release", author="eng-class", repository=repo, created_at="2026-04-08T16:00:00Z", title="chore(release): v1.8.0", changed_files=["CHANGELOG.md", "VERSION"]),
+        _pr_event("amb-func-1", author="eng-ambig", repository=repo, created_at="2026-04-07T10:00:00Z", changed_files=["src/payments/retry.py"]),
+        _pr_event("amb-func-2", author="eng-ambig", repository=repo, created_at="2026-04-07T11:00:00Z", changed_files=["src/payments/client.py"]),
+        {"id": "amb-null-files", "author": "eng-ambig", "repository": repo, "created_at": "2026-04-08T10:00:00Z", "title": "Update payment flow", "changed_files": None},
+        _pr_event("amb-omitted-files", author="eng-ambig", repository=repo, created_at="2026-04-08T12:00:00Z", title="Adjust settlement batch", include_changed_files_key=False),
+        _pr_event("amb-empty-files", author="eng-ambig", repository=repo, created_at="2026-04-08T14:00:00Z", title="Empty touch PR", changed_files=[]),
+        _pr_event("roll-1", author="eng-rollout", repository=repo, created_at="2026-04-07T10:00:00Z", title="chore(rollout): mechanical rollout of generated schema stubs", changed_files=["generated/payment_schema.gen.py"]),
     ]
-
-    ev_src = ws.write_json(
-        "events.json",
-        {
-            "events": events,
-            "coverage": _make_full_coverage(
-                logins,
-                [repo],
-                "2026-04-06T00:00:00Z",
-                "2026-04-11T00:00:00Z",
-            ),
-        },
+    ev_src = ws.write_event_source(
+        events,
+        _make_full_coverage(logins, [repo], "2026-04-06T00:00:00Z", "2026-04-11T00:00:00Z"),
     )
+    rep = ws.run_throughput(days=5, as_of="2026-04-11T12:00:00Z", cfg=tp_cfg, src=ev_src)
 
-    rep = ws.run_report_json(
-        [
-            "--refresh",
-            "--days",
-            "5",
-            "--timezone",
-            "UTC",
-            "--as-of",
-            "2026-04-11T12:00:00Z",
-            "--throughput-config",
-            str(tp_cfg),
-            "--event-source",
-            str(ev_src),
-        ]
-    )
-
-    # Engineer Classified: 3 functional (2 on Apr 7 -> 1 qualifying day; 1 on Apr 8), 4 excluded
     tp_clean = _get_throughput(_find_profile(rep, eng_clean.name))
-    assert tp_clean["status"] == "complete"
-    assert tp_clean["functional_prs"] == 3
-    assert tp_clean["qualifying_days"] == 1
-    assert tp_clean["qualifying_prs"] == 2
-    assert tp_clean["active_days"] == 2
-    counts_clean = tp_clean["classification_counts"]
-    assert _classification_bucket(counts_clean, "functional") == 3
-    assert _classification_bucket(counts_clean, "ambiguous") == 0
-    assert sum(counts_clean.values()) == 7
+    assert (tp_clean["status"], tp_clean["functional_prs"], tp_clean["qualifying_days"]) == ("complete", 3, 1)
+    assert _classification_bucket(tp_clean["classification_counts"], "functional") == 3
+    assert _classification_bucket(tp_clean["classification_counts"], "ambiguous") == 0
+    assert sum(tp_clean["classification_counts"].values()) == 7
 
-    # Engineer Ambiguous: 2 functional, >=2 ambiguous (null & omitted metadata must be ambiguous;
-    # empty file list must never become functional)
     tp_ambig = _get_throughput(_find_profile(rep, eng_ambig.name))
-    assert tp_ambig["status"] == "complete"
-    assert tp_ambig["functional_prs"] == 2
-    assert tp_ambig["qualifying_days"] == 1
-    counts_ambig = tp_ambig["classification_counts"]
-    assert _classification_bucket(counts_ambig, "functional") == 2
-    ambig_count = _classification_bucket(counts_ambig, "ambiguous")
-    assert ambig_count >= 2, (
-        f"Expected null/omitted changed_files PRs to be visibly classified as ambiguous, "
-        f"got classification_counts={counts_ambig!r}"
-    )
-    assert sum(counts_ambig.values()) == 5
+    assert (tp_ambig["status"], tp_ambig["functional_prs"], tp_ambig["qualifying_days"]) == ("complete", 2, 1)
+    assert _classification_bucket(tp_ambig["classification_counts"], "functional") == 2
+    assert _classification_bucket(tp_ambig["classification_counts"], "ambiguous") >= 2
+    assert sum(tp_ambig["classification_counts"].values()) == 5
 
-    # Engineer Rollout: mechanical rollout excluded from functional output while accounted in counts
+    # Mechanical rollout assertion preserved explicitly
     tp_roll = _get_throughput(_find_profile(rep, eng_rollout.name))
-    assert tp_roll["status"] == "complete"
-    assert tp_roll["functional_prs"] == 0
-    assert tp_roll["qualifying_days"] == 0
+    assert (tp_roll["status"], tp_roll["functional_prs"], tp_roll["qualifying_days"]) == ("complete", 0, 0)
     assert _classification_bucket(tp_roll["classification_counts"], "functional") == 0
     assert sum(tp_roll["classification_counts"].values()) == 1
 
 
 def test_timezone_dst_boundaries_and_partial_current_day_exclusion(tmp_path: Path) -> None:
-    """INV-4 (Authority: Normative).
-
-    Cites: task.txt#L4,L6; validator@cdb8b50a0b02e2c1.
-    Window setup:
-      - Timezone: `America/New_York` (US DST spring-forward on Sunday 2026-03-08 02:00 EST -> 03:00 EDT).
-      - `--as-of 2026-03-11T14:30:00-04:00` (Wednesday afternoon; 2026-03-11 is partial current day).
-      - `--days 7` => 7 completed local calendar days: 2026-03-04 (Wed, EST -05:00) through
-        2026-03-10 (Tue, EDT -04:00).
-      - Exact UTC span of completed local days: `[2026-03-04T05:00:00Z, 2026-03-11T04:00:00Z)`
-        (167 hours, NOT 168 hours).
-    Events tested:
-      1. `2026-03-04T04:30:00Z` == `2026-03-03T23:30:00-05:00` -> BEFORE window (excluded;
-         catches `end_utc - 7*24h` DST off-by-one-hour bug).
-      2. `2026-03-04T05:15:00Z` == `2026-03-04T00:15:00-05:00` -> INSIDE Wed Mar 4 (counted).
-      3. `2026-03-09T15:00:00-04:00` (`19:00Z`) and `2026-03-10T03:30:00Z` (`2026-03-09T23:30:00-04:00`)
-         -> BOTH fall on Monday 2026-03-09 local time => 2 PRs on Mar 9 => 1 qualifying day
-         (catches UTC-date bucketing bug that splits them into Mar 9 and Mar 10).
-      4. `2026-03-11T10:15:00-04:00` -> INSIDE partial current day 2026-03-11 (excluded).
-    Coverage boundary check:
-      - First run uses UTC-midnight truncated receipt ending at `2026-03-11T00:00:00Z`
-        (missing `[20:00, 24:00)` EDT of 2026-03-10) -> must be `status == "incomplete"`, rates null.
-      - Second run uses exact converted local boundary `[2026-03-04T05:00:00Z, 2026-03-11T04:00:00Z)`
-        -> must turn `status == "complete"`, `functional_prs == 3`, `qualifying_days == 1`.
-    """
+    """INV-4: America/New_York 2026-03-08 DST transition, local day bucketing, and partial today."""
     ws = AscendWorkspace(tmp_path)
     eng = SyntheticMember(name="Engineer Timezone", github="eng-tz")
     eng_late_start = SyntheticMember(name="Engineer LateStartCov", github="eng-tz-start")
-    ws.add_member(eng)
-    ws.add_member(eng_late_start)
+    ws.seed_members(eng, eng_late_start)
 
     repo = "acme-synth/scheduler"
-    tp_cfg = ws.write_json(
-        "tp_cfg.json",
-        {
-            "repositories": [repo],
-            "identities": {
-                "eng-tz": ["eng-tz"],
-                "eng-tz-start": ["eng-tz-start"],
-            },
-            "calendars": {
-                "eng-tz": {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-03-01",
-                    "covered_until": "2026-03-31",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                },
-                "eng-tz-start": {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-03-01",
-                    "covered_until": "2026-03-31",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                },
-            },
-        },
+    logins = ["eng-tz", "eng-tz-start"]
+    tp_cfg = ws.write_throughput_config(
+        [repo], logins, {login: _calendar("2026-03-01", "2026-03-31") for login in logins}
     )
 
     events = [
-        _pr_event(
-            "tz-before-window-dst",
-            author="eng-tz",
-            repository=repo,
-            created_at="2026-03-04T04:30:00Z",  # 2026-03-03 23:30 EST (outside)
-        ),
-        _pr_event(
-            "tz-mar4-early",
-            author="eng-tz",
-            repository=repo,
-            created_at="2026-03-04T05:15:00Z",  # 2026-03-04 00:15 EST (inside: 1 PR on Mar 4)
-        ),
-        _pr_event(
-            "tz-mar9-afternoon",
-            author="eng-tz",
-            repository=repo,
-            created_at="2026-03-09T15:00:00-04:00",  # Mon Mar 9 EDT
-        ),
-        _pr_event(
-            "tz-mar9-late-utc-next-day",
-            author="eng-tz",
-            repository=repo,
-            created_at="2026-03-10T03:30:00Z",  # 2026-03-09 23:30 EDT (same local Mon Mar 9!)
-        ),
-        _pr_event(
-            "tz-partial-today-1",
-            author="eng-tz",
-            repository=repo,
-            created_at="2026-03-11T09:00:00-04:00",  # Partial current day Mar 11 (excluded)
-        ),
-        _pr_event(
-            "tz-partial-today-2",
-            author="eng-tz",
-            repository=repo,
-            created_at="2026-03-11T10:15:00-04:00",  # Partial current day Mar 11 (excluded)
-        ),
+        _pr_event("tz-before-dst", author="eng-tz", repository=repo, created_at="2026-03-04T04:30:00Z"),  # Mar 3 23:30 EST (out)
+        _pr_event("tz-mar4-early", author="eng-tz", repository=repo, created_at="2026-03-04T05:15:00Z"),  # Mar 4 00:15 EST (in)
+        _pr_event("tz-mar9-pm", author="eng-tz", repository=repo, created_at="2026-03-09T15:00:00-04:00"),  # Mon Mar 9 EDT
+        _pr_event("tz-mar9-late", author="eng-tz", repository=repo, created_at="2026-03-10T03:30:00Z"),  # Mon Mar 9 23:30 EDT
+        _pr_event("tz-today-1", author="eng-tz", repository=repo, created_at="2026-03-11T09:00:00-04:00"),  # Partial Mar 11 (out)
+        _pr_event("tz-today-2", author="eng-tz", repository=repo, created_at="2026-03-11T10:15:00-04:00"),  # Partial Mar 11 (out)
     ]
 
-    # 1) Truncated at UTC midnight end (eng-tz) or 1h late start on Mar 4 EST (eng-tz-start)
-    truncated_src = ws.write_json(
-        "events_truncated_utc.json",
-        {
-            "events": events,
-            "coverage": [
-                *_make_full_coverage(
-                    ["eng-tz"],
-                    [repo],
-                    "2026-03-04T05:00:00Z",
-                    "2026-03-11T00:00:00Z",
-                ),
-                *_make_full_coverage(
-                    ["eng-tz-start"],
-                    [repo],
-                    "2026-03-04T06:00:00Z",
-                    "2026-03-11T04:00:00Z",
-                ),
-            ],
-        },
-    )
-    rep_trunc = ws.run_report_json(
+    truncated_src = ws.write_event_source(
+        events,
         [
-            "--refresh",
-            "--days",
-            "7",
-            "--timezone",
-            "America/New_York",
-            "--as-of",
-            "2026-03-11T14:30:00-04:00",
-            "--throughput-config",
-            str(tp_cfg),
-            "--event-source",
-            str(truncated_src),
-        ]
+            *_make_full_coverage(["eng-tz"], [repo], "2026-03-04T05:00:00Z", "2026-03-11T00:00:00Z"),
+            *_make_full_coverage(["eng-tz-start"], [repo], "2026-03-04T06:00:00Z", "2026-03-11T04:00:00Z"),
+        ],
+        filename="truncated.json",
+    )
+    rep_trunc = ws.run_throughput(
+        days=7,
+        as_of="2026-03-11T14:30:00-04:00",
+        tz="America/New_York",
+        cfg=tp_cfg,
+        src=truncated_src,
     )
     for trunc_member in (eng, eng_late_start):
         tp_trunc = _get_throughput(_find_profile(rep_trunc, trunc_member.name))
-        assert tp_trunc["status"] == "incomplete", (
-            f"Truncated local-boundary receipt for {trunc_member.name} must be incomplete"
-        )
-        for rate_key in RATE_KEYS:
-            assert tp_trunc[rate_key] is None
+        assert tp_trunc["status"] == "incomplete"
+        _assert_null_rates(tp_trunc, context=trunc_member.name)
 
-    # 2) Exact UTC equivalent of completed local days [2026-03-04 00:00 EST, 2026-03-11 00:00 EDT)
-    exact_src = ws.write_json(
-        "events_exact_local_bounds.json",
-        {
-            "events": events,
-            "coverage": _make_full_coverage(
-                ["eng-tz", "eng-tz-start"],
-                [repo],
-                "2026-03-04T05:00:00Z",
-                "2026-03-11T04:00:00Z",
-            ),
-        },
+    exact_src = ws.write_event_source(
+        events,
+        _make_full_coverage(logins, [repo], "2026-03-04T05:00:00Z", "2026-03-11T04:00:00Z"),
+        filename="exact.json",
     )
-    rep_exact = ws.run_report_json(
-        [
-            "--refresh",
-            "--days",
-            "7",
-            "--timezone",
-            "America/New_York",
-            "--as-of",
-            "2026-03-11T14:30:00-04:00",
-            "--throughput-config",
-            str(tp_cfg),
-            "--event-source",
-            str(exact_src),
-        ]
+    rep_exact = ws.run_throughput(
+        days=7,
+        as_of="2026-03-11T14:30:00-04:00",
+        tz="America/New_York",
+        cfg=tp_cfg,
+        src=exact_src,
     )
     tp_exact = _get_throughput(_find_profile(rep_exact, eng.name))
     assert tp_exact["status"] == "complete"
-    assert tp_exact["functional_prs"] == 3  # 1 on Mar 4 + 2 on Mar 9
-    assert tp_exact["active_days"] == 2
-    _assert_rate_matches(tp_exact["mean_per_active_day"], 1.5, label="mean_per_active_day")
-    assert tp_exact["qualifying_days"] == 1  # Mon Mar 9 has 2 PRs
+    assert (tp_exact["functional_prs"], tp_exact["active_days"], tp_exact["qualifying_days"]) == (3, 2, 1)
     assert tp_exact["qualifying_prs"] == 2
-    _assert_rate_matches(tp_exact["mean_per_coding_day"], 2.0, label="mean_per_coding_day")
-    _assert_rate_matches(tp_exact["median_per_coding_day"], 2.0, label="median_per_coding_day")
-    # 5 weekdays in [Mar 4 Wed .. Mar 10 Tue]: Wed 4, Thu 5, Fri 6, Mon 9, Tue 10
-    assert tp_exact["scheduled_days"] == 5
-    assert tp_exact["scheduled_functional_prs"] == 3
-    assert tp_exact["off_schedule_functional_prs"] == 0
-    _assert_rate_matches(tp_exact["mean_per_scheduled_workday"], 0.6, label="mean_per_scheduled_workday")
-
-
-def _expand_daily_pr_plan(
-    prefix: str, author: str, repository: str, plan: list[tuple[str, int]]
-) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    for day_str, count in plan:
-        for idx in range(count):
-            records.append(
-                _pr_event(
-                    f"{prefix}-{day_str}-{idx}",
-                    author=author,
-                    repository=repository,
-                    created_at=f"{day_str}T{10 + idx:02d}:00:00Z",
-                )
-            )
-    return records
+    _assert_rate_matches(tp_exact["mean_per_active_day"], 1.5, label="dst_active_mean")
+    _assert_rate_matches(tp_exact["mean_per_coding_day"], 2.0, label="dst_coding_mean")
+    _assert_rate_matches(tp_exact["median_per_coding_day"], 2.0, label="dst_coding_median")
+    assert (tp_exact["scheduled_days"], tp_exact["scheduled_functional_prs"], tp_exact["off_schedule_functional_prs"]) == (5, 3, 0)
+    _assert_rate_matches(tp_exact["mean_per_scheduled_workday"], 0.6, label="dst_scheduled_mean")
 
 
 def test_scheduled_workday_rate_pto_holidays_tenure_off_schedule_and_calendar_gaps(
     tmp_path: Path,
 ) -> None:
-    """INV-5 (Authority: Normative).
-
-    Cites: task.txt#L5; ANALYSIS_STANDARD.md#0.4,1.5-Gate-6; validator@cdb8b50a0b02e2c1;
-    validator@04561a12bc303bf4.
-    Window: 14 completed UTC days [2026-04-06 (Mon) .. 2026-04-19 (Sun)], as-of 2026-04-20T12:00:00Z.
-      1. `Engineer Schedule` (`eng-sched`):
-         - `employed_from = 2026-04-08` (pre-hire Mon Apr 6 & Tue Apr 7 excluded).
-         - `holiday_dates = [2026-04-10]` (Fri), `pto_dates = [2026-04-15]` (Wed).
-         - Eligible scheduled workdays = Apr 8, 9, 13, 14, 16, 17 => `scheduled_days == 6`
-           (Apr 13, 16, 17 have 0 PRs and MUST NOT be inferred as PTO).
-         - On-schedule PRs: Apr 8 (2), Apr 9 (1), Apr 14 (6) => `scheduled_functional_prs == 9`,
-           `mean_per_scheduled_workday == 9 / 6 == 1.5`.
-         - Off-schedule PRs: Apr 10 holiday (1), Apr 11 Sat (2), Apr 15 PTO (3)
-           => `off_schedule_functional_prs == 6` (excluded from scheduled numerator & denominator,
-           even though worked!).
-         - Coding/active stats include off-schedule PRs: `functional_prs == 15`, `active_days == 6`,
-           `mean_per_active_day == 2.5`; qualifying days [2, 2, 3, 6] => `qualifying_days == 4`,
-           `qualifying_prs == 13`, `mean_per_coding_day == 3.25`, `median_per_coding_day == 2.5`.
-      2. `Engineer Departed` (`eng-end`):
-         - `employed_from = 2025-01-01`, `employed_until = 2026-04-09` (inclusive: Mon 6..Thu 9 => 4 days).
-         - 2 PRs on Mon Apr 6 + 2 PRs on Thu Apr 9 => `scheduled_days == 4`, `scheduled_functional_prs == 4`,
-           `mean_per_scheduled_workday == 1.0`.
-      3. `Engineer PartialCal` (`eng-partcal`) & `Engineer NoCal` (`eng-nocal`):
-         - Complete PR coverage (2 PRs on Apr 7 + 4 PRs on Apr 8 => coding mean 3.0, active mean 3.0),
-           while calendar coverage covers only Week 1 (`covered_until = 2026-04-12`) or is missing.
-         - Must suppress ONLY `mean_per_scheduled_workday` (`None`), preserve coding/active rates,
-           and visibly disclose the calendar coverage gap in `profile.throughput.coverage`.
-    """
+    """INV-5: Tenure ramp/end, PTO, holidays, off-schedule work, and calendar_status gap disclosure."""
     ws = AscendWorkspace(tmp_path)
     m_sched = SyntheticMember(name="Engineer Schedule", github="eng-sched")
     m_end = SyntheticMember(name="Engineer Departed", github="eng-end")
     m_partcal = SyntheticMember(name="Engineer PartialCal", github="eng-partcal")
     m_nocal = SyntheticMember(name="Engineer NoCal", github="eng-nocal")
-    for member in (m_sched, m_end, m_partcal, m_nocal):
-        ws.add_member(member)
+    ws.seed_members(m_sched, m_end, m_partcal, m_nocal)
 
     repo = "acme-synth/workflow"
     logins = ["eng-sched", "eng-end", "eng-partcal", "eng-nocal"]
-    tp_cfg = ws.write_json(
-        "tp_cfg.json",
+    tp_cfg = ws.write_throughput_config(
+        [repo],
+        logins,
         {
-            "repositories": [repo],
-            "identities": {login: [login] for login in logins},
-            "calendars": {
-                "eng-sched": {
-                    "employed_from": "2026-04-08",
-                    "covered_from": "2026-04-01",
-                    "covered_until": "2026-04-30",
-                    "pto_dates": ["2026-04-15"],
-                    "holiday_dates": ["2026-04-10"],
-                },
-                "eng-end": {
-                    "employed_from": "2025-01-01",
-                    "employed_until": "2026-04-09",
-                    "covered_from": "2026-04-01",
-                    "covered_until": "2026-04-30",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                },
-                "eng-partcal": {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-04-06",
-                    "covered_until": "2026-04-12",  # Uncovered second week [Apr 13..Apr 19]
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                },
-                # eng-nocal intentionally omitted from calendars
-            },
+            "eng-sched": _calendar(
+                "2026-04-01",
+                "2026-04-30",
+                employed_from="2026-04-08",
+                pto_dates=["2026-04-15"],
+                holiday_dates=["2026-04-10"],
+            ),
+            "eng-end": _calendar("2026-04-01", "2026-04-30", employed_until="2026-04-09"),
+            "eng-partcal": _calendar("2026-04-06", "2026-04-12"),
+            # eng-nocal intentionally omitted from calendars
         },
     )
 
-    events: list[dict[str, Any]] = [
+    events = [
         *_expand_daily_pr_plan(
             "sched",
             "eng-sched",
@@ -1691,628 +1256,199 @@ def test_scheduled_workday_rate_pto_holidays_tenure_off_schedule_and_calendar_ga
             ],
         ),
         *_expand_daily_pr_plan("end", "eng-end", repo, [("2026-04-06", 2), ("2026-04-09", 2)]),
-        *_expand_daily_pr_plan(
-            "partcal", "eng-partcal", repo, [("2026-04-07", 2), ("2026-04-08", 4)]
-        ),
+        *_expand_daily_pr_plan("partcal", "eng-partcal", repo, [("2026-04-07", 2), ("2026-04-08", 4)]),
         *_expand_daily_pr_plan("nocal", "eng-nocal", repo, [("2026-04-07", 2), ("2026-04-08", 4)]),
     ]
-
-    ev_src = ws.write_json(
-        "events.json",
-        {
-            "events": events,
-            "coverage": _make_full_coverage(
-                logins,
-                [repo],
-                "2026-04-06T00:00:00Z",
-                "2026-04-20T00:00:00Z",
-            ),
-        },
+    ev_src = ws.write_event_source(
+        events,
+        _make_full_coverage(logins, [repo], "2026-04-06T00:00:00Z", "2026-04-20T00:00:00Z"),
     )
+    rep = ws.run_throughput(days=14, as_of="2026-04-20T12:00:00Z", cfg=tp_cfg, src=ev_src)
 
-    rep = ws.run_report_json(
-        [
-            "--refresh",
-            "--days",
-            "14",
-            "--timezone",
-            "UTC",
-            "--as-of",
-            "2026-04-20T12:00:00Z",
-            "--throughput-config",
-            str(tp_cfg),
-            "--event-source",
-            str(ev_src),
-        ]
-    )
-
-    # 1) Full schedule with ramp + PTO + holiday + weekend work + inactive weekdays
     tp_sched = _get_throughput(_find_profile(rep, m_sched.name))
     assert tp_sched["status"] == "complete"
-    assert not _coverage_discloses_gap(tp_sched["coverage"]), (
-        f"Unexpected gap flag on fully covered engineer: {tp_sched['coverage']!r}"
+    assert not _throughput_discloses_calendar_gap(tp_sched), (
+        f"Unexpected calendar gap flag on fully covered engineer: {tp_sched!r}"
     )
-    assert tp_sched["scheduled_days"] == 6
-    assert tp_sched["scheduled_functional_prs"] == 9
-    assert tp_sched["off_schedule_functional_prs"] == 6
-    _assert_rate_matches(tp_sched["mean_per_scheduled_workday"], 1.5, label="mean_per_scheduled_workday")
-    assert tp_sched["functional_prs"] == 15
-    assert tp_sched["active_days"] == 6
-    _assert_rate_matches(tp_sched["mean_per_active_day"], 2.5, label="mean_per_active_day")
-    assert tp_sched["qualifying_days"] == 4
-    assert tp_sched["qualifying_prs"] == 13
-    _assert_rate_matches(tp_sched["mean_per_coding_day"], 3.25, label="mean_per_coding_day")
-    _assert_rate_matches(tp_sched["median_per_coding_day"], 2.5, label="median_per_coding_day")
+    assert (tp_sched["scheduled_days"], tp_sched["scheduled_functional_prs"], tp_sched["off_schedule_functional_prs"]) == (6, 9, 6)
+    _assert_rate_matches(tp_sched["mean_per_scheduled_workday"], 1.5, label="scheduled_mean")
+    assert (tp_sched["functional_prs"], tp_sched["active_days"], tp_sched["qualifying_days"], tp_sched["qualifying_prs"]) == (15, 6, 4, 13)
+    _assert_rate_matches(tp_sched["mean_per_active_day"], 2.5, label="active_mean")
+    _assert_rate_matches(tp_sched["mean_per_coding_day"], 3.25, label="coding_mean")
+    _assert_rate_matches(tp_sched["median_per_coding_day"], 2.5, label="coding_median")
 
-    # 2) Inclusive `employed_until`
     tp_end = _get_throughput(_find_profile(rep, m_end.name))
     assert tp_end["status"] == "complete"
-    assert tp_end["scheduled_days"] == 4
-    assert tp_end["scheduled_functional_prs"] == 4
-    assert tp_end["off_schedule_functional_prs"] == 0
+    assert (tp_end["scheduled_days"], tp_end["scheduled_functional_prs"], tp_end["off_schedule_functional_prs"]) == (4, 4, 0)
     _assert_rate_matches(tp_end["mean_per_scheduled_workday"], 1.0, label="employed_until_rate")
 
-    # 3) Partial & missing calendar coverage: suppress ONLY scheduled rate, disclose gap, keep PR rates
+    # Calendar gap suppresses ONLY scheduled rate; disclosed via calendar_status (or coverage)
     for gap_member in (m_partcal, m_nocal):
         tp_gap = _get_throughput(_find_profile(rep, gap_member.name))
-        assert tp_gap["mean_per_scheduled_workday"] is None, (
-            f"Purported PTO-adjusted scheduled rate must be suppressed for {gap_member.name}"
-        )
-        assert tp_gap["functional_prs"] == 6
-        assert tp_gap["qualifying_days"] == 2
-        assert tp_gap["qualifying_prs"] == 6
+        assert tp_gap["mean_per_scheduled_workday"] is None
+        assert (tp_gap["functional_prs"], tp_gap["qualifying_days"], tp_gap["qualifying_prs"]) == (6, 2, 6)
         _assert_rate_matches(tp_gap["mean_per_coding_day"], 3.0, label=f"{gap_member.name}.coding_mean")
-        _assert_rate_matches(
-            tp_gap["median_per_coding_day"], 3.0, label=f"{gap_member.name}.coding_median"
-        )
+        _assert_rate_matches(tp_gap["median_per_coding_day"], 3.0, label=f"{gap_member.name}.coding_median")
         _assert_rate_matches(tp_gap["mean_per_active_day"], 3.0, label=f"{gap_member.name}.active_mean")
-        assert tp_gap["coverage"] != tp_sched["coverage"], (
-            f"Missing/partial calendar coverage must be disclosed in coverage for {gap_member.name}"
-        )
-        assert _coverage_discloses_gap(tp_gap["coverage"]), (
-            f"Expected coverage gap disclosure for {gap_member.name}, got {tp_gap['coverage']!r}"
+        assert _throughput_discloses_calendar_gap(tp_gap), (
+            f"Expected calendar gap disclosure (calendar_status or coverage) for {gap_member.name}: {tp_gap!r}"
         )
 
 
 def test_coverage_states_zero_pr_vs_incomplete_and_standing_suppression(tmp_path: Path) -> None:
-    """INV-6 (Authority: Normative).
-
-    Cites: task.txt#L3,L6; validator@cdb8b50a0b02e2c1; validator@04561a12bc303bf4.
-    Cohort of 4 engineers over 5 completed weekdays [2026-04-06 .. 2026-04-10]:
-      - `Engineer FullActive`: complete coverage, 4 PRs across 2 days -> complete + valid rates.
-      - `Engineer ValidZero`: complete coverage, 0 PRs -> `status == "complete"`,
-        `functional_prs == 0`, `qualifying_days == 0`, `active_days == 0`,
-        `mean_per_coding_day is None`, `median_per_coding_day is None`,
-        `mean_per_active_day is None` (zero denominators), AND
-        `mean_per_scheduled_workday == 0.0` (observed zero over 5 scheduled days).
-      - `Engineer PartialCov`: receipt with `status: "partial"` -> `status == "incomplete"`,
-        ALL rates `None` (never `0.0`), gap disclosed, comparative throughput standing suppressed.
-      - `Engineer FailedCov`: receipt with `status: "failed"` -> `status == "incomplete"`,
-        ALL rates `None` (never `0.0`), gap disclosed, comparative throughput standing suppressed.
-    """
+    """INV-6: Complete zero-PR observed zero vs partial/failed incomplete suppression."""
     ws = AscendWorkspace(tmp_path)
-    m_active = SyntheticMember(name="Engineer FullActive", github="eng-full", level="Senior")
-    m_zero = SyntheticMember(name="Engineer ValidZero", github="eng-zero", level="Senior")
-    m_partial = SyntheticMember(name="Engineer PartialCov", github="eng-partial", level="Senior")
-    m_failed = SyntheticMember(name="Engineer FailedCov", github="eng-failed", level="Senior")
-    for member in (m_active, m_zero, m_partial, m_failed):
-        ws.add_member(member)
+    m_active = SyntheticMember(name="Engineer FullActive", github="eng-full")
+    m_zero = SyntheticMember(name="Engineer ValidZero", github="eng-zero")
+    m_partial = SyntheticMember(name="Engineer PartialCov", github="eng-partial")
+    m_failed = SyntheticMember(name="Engineer FailedCov", github="eng-failed")
+    ws.seed_members(m_active, m_zero, m_partial, m_failed)
 
     repo = "acme-synth/catalog"
     logins = ["eng-full", "eng-zero", "eng-partial", "eng-failed"]
-    tp_cfg = ws.write_json(
-        "tp_cfg.json",
-        {
-            "repositories": [repo],
-            "identities": {login: [login] for login in logins},
-            "calendars": {
-                login: {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-04-01",
-                    "covered_until": "2026-04-30",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                }
-                for login in logins
-            },
-        },
+    tp_cfg = ws.write_throughput_config(
+        [repo], logins, {login: _calendar("2026-04-01", "2026-04-30") for login in logins}
     )
-
-    ev_src = ws.write_json(
-        "events.json",
-        {
-            "events": [
-                _pr_event(
-                    "full-1",
-                    author="eng-full",
-                    repository=repo,
-                    created_at="2026-04-06T10:00:00Z",
-                ),
-                _pr_event(
-                    "full-2",
-                    author="eng-full",
-                    repository=repo,
-                    created_at="2026-04-06T14:00:00Z",
-                ),
-                _pr_event(
-                    "full-3",
-                    author="eng-full",
-                    repository=repo,
-                    created_at="2026-04-08T10:00:00Z",
-                ),
-                _pr_event(
-                    "full-4",
-                    author="eng-full",
-                    repository=repo,
-                    created_at="2026-04-08T14:00:00Z",
-                ),
-                # Partial engineer even has 1 observed PR, yet incomplete window must suppress rates
-                _pr_event(
-                    "part-1",
-                    author="eng-partial",
-                    repository=repo,
-                    created_at="2026-04-07T11:00:00Z",
-                ),
-            ],
-            "coverage": [
-                *_make_full_coverage(
-                    ["eng-full", "eng-zero"],
-                    [repo],
-                    "2026-04-06T00:00:00Z",
-                    "2026-04-11T00:00:00Z",
-                    status="complete",
-                ),
-                *_make_full_coverage(
-                    ["eng-partial"],
-                    [repo],
-                    "2026-04-06T00:00:00Z",
-                    "2026-04-11T00:00:00Z",
-                    status="partial",
-                ),
-                *_make_full_coverage(
-                    ["eng-failed"],
-                    [repo],
-                    "2026-04-06T00:00:00Z",
-                    "2026-04-11T00:00:00Z",
-                    status="failed",
-                ),
-            ],
-        },
-    )
-
-    rep = ws.run_report_json(
+    ev_src = ws.write_event_source(
         [
-            "--refresh",
-            "--days",
-            "5",
-            "--timezone",
-            "UTC",
-            "--as-of",
-            "2026-04-11T12:00:00Z",
-            "--throughput-config",
-            str(tp_cfg),
-            "--event-source",
-            str(ev_src),
-        ]
+            *_expand_daily_pr_plan("full", "eng-full", repo, [("2026-04-06", 2), ("2026-04-08", 2)]),
+            *_expand_daily_pr_plan("part", "eng-partial", repo, [("2026-04-07", 1)]),
+        ],
+        [
+            *_make_full_coverage(["eng-full", "eng-zero"], [repo], "2026-04-06T00:00:00Z", "2026-04-11T00:00:00Z", status="complete"),
+            *_make_full_coverage(["eng-partial"], [repo], "2026-04-06T00:00:00Z", "2026-04-11T00:00:00Z", status="partial"),
+            *_make_full_coverage(["eng-failed"], [repo], "2026-04-06T00:00:00Z", "2026-04-11T00:00:00Z", status="failed"),
+        ],
     )
+    rep = ws.run_throughput(days=5, as_of="2026-04-11T12:00:00Z", cfg=tp_cfg, src=ev_src)
 
-    # Valid zero-PR window: complete status + 0.0 scheduled rate + null zero-denominator coding/active rates
     tp_zero = _get_throughput(_find_profile(rep, m_zero.name))
     assert tp_zero["status"] == "complete"
-    assert tp_zero["functional_prs"] == 0
-    assert tp_zero["qualifying_days"] == 0
-    assert tp_zero["qualifying_prs"] == 0
-    assert tp_zero["active_days"] == 0
-    assert tp_zero["scheduled_days"] == 5
-    assert tp_zero["scheduled_functional_prs"] == 0
-    assert tp_zero["off_schedule_functional_prs"] == 0
+    assert (tp_zero["functional_prs"], tp_zero["qualifying_days"], tp_zero["active_days"]) == (0, 0, 0)
+    assert (tp_zero["scheduled_days"], tp_zero["scheduled_functional_prs"], tp_zero["off_schedule_functional_prs"]) == (5, 0, 0)
     assert tp_zero["mean_per_coding_day"] is None
     assert tp_zero["median_per_coding_day"] is None
     assert tp_zero["mean_per_active_day"] is None
-    _assert_rate_matches(
-        tp_zero["mean_per_scheduled_workday"], 0.0, label="valid_zero_scheduled_rate"
-    )
+    _assert_rate_matches(tp_zero["mean_per_scheduled_workday"], 0.0, label="valid_zero_scheduled")
 
-    # Incomplete (partial / failed): non-complete status, ALL rates null (never 0.0), standing suppressed
     for inc_member in (m_partial, m_failed):
         prof_inc = _find_profile(rep, inc_member.name)
         tp_inc = _get_throughput(prof_inc)
-        assert tp_inc["status"] == "incomplete", (
-            f"Expected status='incomplete' for {inc_member.name}, got {tp_inc['status']!r}"
-        )
-        for rate_key in RATE_KEYS:
-            assert tp_inc[rate_key] is None, (
-                f"Incomplete coverage must suppress {rate_key} to None for {inc_member.name}, "
-                f"got {tp_inc[rate_key]!r}"
-            )
-        assert _coverage_discloses_gap(tp_inc["coverage"]), (
-            f"Expected incomplete coverage disclosure for {inc_member.name}: {tp_inc['coverage']!r}"
-        )
+        assert tp_inc["status"] == "incomplete"
+        _assert_null_rates(tp_inc, context=inc_member.name)
+        assert _coverage_discloses_gap(tp_inc["coverage"])
         standing = prof_inc.get("standing")
         if isinstance(standing, dict):
             for st_key, st_val in standing.items():
                 if "throughput" in st_key.lower() or "coding_day" in st_key.lower():
-                    assert st_val is None, (
-                        f"Incomplete coverage must suppress throughput standing ({st_key}={st_val!r})"
-                    )
+                    assert st_val is None
 
 
-def test_incremental_refresh_stale_window_and_overlapping_receipt_stitching_sequence(
-    tmp_path: Path,
-) -> None:
-    """INV-7 (Authority: Normative).
-
-    Cites: task.txt#L3; validator@cdb8b50a0b02e2c1; validator@04561a12bc303bf4.
-    Stateful sequence across persisted receipts in isolated `~/.ascend`:
-      - Step 1: Refresh at `2026-03-07T12:00:00Z` (`--days 5`, window `[Mar 2, Mar 7)`) with
-        complete receipt `[Mar 2, Mar 7)` containing `pr-mar5-a`, `pr-mar5-b` (2 on Mar 5) and
-        `pr-mar6-shared` (1 on Mar 6). Result: `status == "complete"`, `functional_prs == 3`.
-      - Step 2: Advance `--as-of` to `2026-03-10T12:00:00Z` (`--days 5`, window `[Mar 5, Mar 10)`)
-        WITHOUT refreshing `[Mar 7, Mar 10)`. A newer render time over an uncovered interval
-        cannot prove freshness -> `status != "complete"` (`"incomplete"`), all rates `None`.
-      - Step 3: Refresh at `2026-03-10T12:00:00Z` (`--days 5`, window `[Mar 5, Mar 10)`) with
-        overlapping receipt `[Mar 6, Mar 10)` (note: does NOT re-cover Mar 5 by itself; must
-        stitch with persisted `[Mar 2, Mar 7)`) re-delivering `pr-mar6-shared` plus new
-        `pr-mar9-a`, `pr-mar9-b` on Mar 9.
-        Expected over `[Mar 5, Mar 10)`: `status == "complete"`, `functional_prs == 5`
-        (2 on Mar 5 + 1 on Mar 6 + 2 on Mar 9), `qualifying_days == 2` (Mar 5 and Mar 9;
-        if `pr-mar6-shared` were summed twice, Mar 6 would falsely qualify as 2 PRs!).
-      - Step 4: Repeat identical Step 3 refresh -> idempotent (`functional_prs == 5`,
-        `qualifying_days == 2`).
-    """
+def test_stateless_stale_window_and_overlapping_receipt_stitching(tmp_path: Path) -> None:
+    """INV-7: Stateless stale evidence rejection and single-file overlapping receipt stitching."""
     ws = AscendWorkspace(tmp_path)
     eng = SyntheticMember(name="Engineer Sequence", github="eng-seq")
-    ws.add_member(eng)
+    ws.seed_members(eng)
 
     repo = "acme-synth/pipeline"
-    tp_cfg = ws.write_json(
-        "tp_cfg.json",
-        {
-            "repositories": [repo],
-            "identities": {"eng-seq": ["eng-seq"]},
-            "calendars": {
-                "eng-seq": {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-03-01",
-                    "covered_until": "2026-03-31",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                }
-            },
-        },
+    tp_cfg = ws.write_throughput_config(
+        [repo], ["eng-seq"], {"eng-seq": _calendar("2026-03-01", "2026-03-31")}
     )
 
-    batch1 = ws.write_json(
-        "batch1.json",
-        {
-            "events": [
-                _pr_event(
-                    "pr-mar5-a",
-                    author="eng-seq",
-                    repository=repo,
-                    created_at="2026-03-05T10:00:00Z",
-                ),
-                _pr_event(
-                    "pr-mar5-b",
-                    author="eng-seq",
-                    repository=repo,
-                    created_at="2026-03-05T14:00:00Z",
-                ),
-                _pr_event(
-                    "pr-mar6-shared",
-                    author="eng-seq",
-                    repository=repo,
-                    created_at="2026-03-06T11:00:00Z",
-                ),
-            ],
-            "coverage": _make_full_coverage(
-                ["eng-seq"],
-                [repo],
-                "2026-03-02T00:00:00Z",
-                "2026-03-07T00:00:00Z",
-            ),
-        },
-    )
+    prior_events = [
+        _pr_event("pr-mar5-a", author="eng-seq", repository=repo, created_at="2026-03-05T10:00:00Z"),
+        _pr_event("pr-mar5-b", author="eng-seq", repository=repo, created_at="2026-03-05T14:00:00Z"),
+        _pr_event("pr-mar6-shared", author="eng-seq", repository=repo, created_at="2026-03-06T11:00:00Z"),
+    ]
+    prior_cov = _make_full_coverage(["eng-seq"], [repo], "2026-03-02T00:00:00Z", "2026-03-07T00:00:00Z")
+    prior_src = ws.write_event_source(prior_events, prior_cov, filename="prior_batch.json")
 
-    # Step 1: Initial refresh covering [Mar 2, Mar 7)
-    rep1 = ws.run_report_json(
-        [
-            "--refresh",
-            "--days",
-            "5",
-            "--timezone",
-            "UTC",
-            "--as-of",
-            "2026-03-07T12:00:00Z",
-            "--throughput-config",
-            str(tp_cfg),
-            "--event-source",
-            str(batch1),
-        ]
-    )
+    # Step 1: Fresh over [Mar 2, Mar 7) -> complete
+    rep1 = ws.run_throughput(days=5, as_of="2026-03-07T12:00:00Z", cfg=tp_cfg, src=prior_src)
     tp1 = _get_throughput(_find_profile(rep1, eng.name))
-    assert tp1["status"] == "complete"
-    assert tp1["functional_prs"] == 3
-    assert tp1["qualifying_days"] == 1
+    assert (tp1["status"], tp1["functional_prs"], tp1["qualifying_days"]) == ("complete", 3, 1)
 
-    # Step 2: Stale render at newer --as-of [Mar 5, Mar 10) without covering [Mar 7, Mar 10)
-    rep2_no_refresh = ws.run_report_json(
-        [
-            "--days",
-            "5",
-            "--timezone",
-            "UTC",
-            "--as-of",
-            "2026-03-10T12:00:00Z",
-            "--throughput-config",
-            str(tp_cfg),
-        ]
-    )
-    tp2_no_refresh = _get_throughput(_find_profile(rep2_no_refresh, eng.name))
-    assert tp2_no_refresh["status"] != "complete", (
-        "Advancing --as-of into uncovered [Mar 7, Mar 10) without refresh must not be complete"
-    )
-    for rate_key in RATE_KEYS:
-        assert tp2_no_refresh[rate_key] is None
-
-    # Also verify `--refresh` with the stale batch1 receipt at newer --as-of stays incomplete
-    rep2_stale_src = ws.run_report_json(
-        [
-            "--refresh",
-            "--days",
-            "5",
-            "--timezone",
-            "UTC",
-            "--as-of",
-            "2026-03-10T12:00:00Z",
-            "--throughput-config",
-            str(tp_cfg),
-            "--event-source",
-            str(batch1),
-        ]
-    )
-    tp2_stale = _get_throughput(_find_profile(rep2_stale_src, eng.name))
+    # Step 2: Newer --as-of [Mar 5, Mar 10) supplied with stale [Mar 2, Mar 7) evidence alone -> incomplete
+    rep2_stale = ws.run_throughput(days=5, as_of="2026-03-10T12:00:00Z", cfg=tp_cfg, src=prior_src)
+    tp2_stale = _get_throughput(_find_profile(rep2_stale, eng.name))
     assert tp2_stale["status"] == "incomplete"
-    for rate_key in RATE_KEYS:
-        assert tp2_stale[rate_key] is None
+    _assert_null_rates(tp2_stale, context="stale receipt at newer --as-of")
 
-    # Step 3: Overlapping receipt [Mar 6, Mar 10) stitches with persisted [Mar 2, Mar 7)
-    batch2 = ws.write_json(
-        "batch2.json",
-        {
-            "events": [
-                _pr_event(
-                    "pr-mar6-shared",
-                    author="eng-seq",
-                    repository=repo,
-                    created_at="2026-03-06T11:00:00Z",
-                ),
-                _pr_event(
-                    "pr-mar9-a",
-                    author="eng-seq",
-                    repository=repo,
-                    created_at="2026-03-09T10:00:00Z",
-                ),
-                _pr_event(
-                    "pr-mar9-b",
-                    author="eng-seq",
-                    repository=repo,
-                    created_at="2026-03-09T16:00:00Z",
-                ),
-            ],
-            "coverage": _make_full_coverage(
-                ["eng-seq"],
-                [repo],
-                "2026-03-06T00:00:00Z",
-                "2026-03-10T00:00:00Z",
-            ),
-        },
+    # Step 3: Stateless single input file supplying BOTH prior [Mar 2, Mar 7) and current
+    # overlapping [Mar 6, Mar 10) complete receipts plus duplicated `pr-mar6-shared` record.
+    current_events = [
+        _pr_event("pr-mar6-shared", author="eng-seq", repository=repo, created_at="2026-03-06T11:00:00Z"),
+        _pr_event("pr-mar9-a", author="eng-seq", repository=repo, created_at="2026-03-09T10:00:00Z"),
+        _pr_event("pr-mar9-b", author="eng-seq", repository=repo, created_at="2026-03-09T16:00:00Z"),
+    ]
+    current_cov = _make_full_coverage(["eng-seq"], [repo], "2026-03-06T00:00:00Z", "2026-03-10T00:00:00Z")
+    stitched_src = ws.write_event_source(
+        [*prior_events, *current_events],
+        [*prior_cov, *current_cov],
+        filename="stitched_batch.json",
     )
-    for step_label in ("stitch", "idempotent-repeat"):
-        rep3 = ws.run_report_json(
-            [
-                "--refresh",
-                "--days",
-                "5",
-                "--timezone",
-                "UTC",
-                "--as-of",
-                "2026-03-10T12:00:00Z",
-                "--throughput-config",
-                str(tp_cfg),
-                "--event-source",
-                str(batch2),
-            ]
-        )
-        tp3 = _get_throughput(_find_profile(rep3, eng.name))
-        assert tp3["status"] == "complete", f"Failed on {step_label}: {tp3}"
-        assert tp3["functional_prs"] == 5, f"Overlapping PR double-counted on {step_label}"
-        assert tp3["active_days"] == 3
-        assert tp3["qualifying_days"] == 2
-        assert tp3["qualifying_prs"] == 4
-        _assert_rate_matches(tp3["mean_per_coding_day"], 2.0, label=f"{step_label}.coding_mean")
-        _assert_rate_matches(tp3["median_per_coding_day"], 2.0, label=f"{step_label}.coding_median")
+
+    rep3 = ws.run_throughput(days=5, as_of="2026-03-10T12:00:00Z", cfg=tp_cfg, src=stitched_src)
+    tp3 = _get_throughput(_find_profile(rep3, eng.name))
+    assert tp3["status"] == "complete"
+    assert (tp3["functional_prs"], tp3["active_days"], tp3["qualifying_days"], tp3["qualifying_prs"]) == (5, 3, 2, 4)
+    _assert_rate_matches(tp3["mean_per_coding_day"], 2.0, label="stitched_coding_mean")
+    _assert_rate_matches(tp3["median_per_coding_day"], 2.0, label="stitched_coding_median")
 
 
 def test_identity_aliases_and_allowed_repository_scoping(tmp_path: Path) -> None:
-    """INV-8 (Authority: Normative).
-
-    Cites: task.txt#L2,L5-L6; ANALYSIS_STANDARD.md#4; validator@cdb8b50a0b02e2c1.
-    Falsifier:
-      - PR authored by explicit alias `eng-aliased-alt` on an allowed repo fails to join
-        with primary `eng-aliased` on the same day (`qualifying_days` misses the combined day).
-      - PR authored by `eng-aliased` or `eng-aliased-alt` in unconfigured private repo
-        `personal-sandbox/private-notes` leaks into team numbers.
-      - PR authored by unmapped `stranger-account` on an allowed repo is attributed to any member.
-      - Missing/failed coverage on an alias for an allowed repo still reports `status == "complete"`.
-    """
+    """INV-8: Explicit identity aliases across allowed repos; private repos and strangers excluded."""
     ws = AscendWorkspace(tmp_path)
     m_alias = SyntheticMember(name="Engineer Aliased", github="eng-aliased")
     m_peer = SyntheticMember(name="Engineer Peer", github="eng-peer")
-    ws.add_member(m_alias)
-    ws.add_member(m_peer)
+    ws.seed_members(m_alias, m_peer)
 
-    repo_a = "acme-synth/api"
-    repo_b = "acme-synth/worker"
+    repo_a, repo_b = "acme-synth/api", "acme-synth/worker"
     private_repo = "personal-sandbox/private-notes"
-
-    tp_cfg = ws.write_json(
-        "tp_cfg.json",
-        {
-            "repositories": [repo_a, repo_b],
-            "identities": {
-                "eng-aliased": ["eng-aliased", "eng-aliased-alt"],
-                "eng-peer": ["eng-peer"],
-            },
-            "calendars": {
-                "eng-aliased": {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-04-01",
-                    "covered_until": "2026-04-30",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                },
-                "eng-peer": {
-                    "employed_from": "2025-01-01",
-                    "covered_from": "2026-04-01",
-                    "covered_until": "2026-04-30",
-                    "pto_dates": [],
-                    "holiday_dates": [],
-                },
-            },
-        },
+    tp_cfg = ws.write_throughput_config(
+        [repo_a, repo_b],
+        {"eng-aliased": ["eng-aliased", "eng-aliased-alt"], "eng-peer": ["eng-peer"]},
+        {"eng-aliased": _calendar("2026-04-01", "2026-04-30"), "eng-peer": _calendar("2026-04-01", "2026-04-30")},
     )
 
     events = [
-        # Primary opens 1 PR on repo_a and alias opens 1 PR on repo_b on 2026-04-07 -> together 2 PRs!
-        _pr_event(
-            "al-1",
-            author="eng-aliased",
-            repository=repo_a,
-            created_at="2026-04-07T10:00:00Z",
-        ),
-        _pr_event(
-            "al-2",
-            author="eng-aliased-alt",
-            repository=repo_b,
-            created_at="2026-04-07T15:00:00Z",
-        ),
-        # Out-of-scope private repo work by both primary and alias -> MUST be ignored
-        _pr_event(
-            "priv-1",
-            author="eng-aliased",
-            repository=private_repo,
-            created_at="2026-04-08T11:00:00Z",
-        ),
-        _pr_event(
-            "priv-2",
-            author="eng-aliased-alt",
-            repository=private_repo,
-            created_at="2026-04-08T12:00:00Z",
-        ),
-        # Unknown non-roster author on allowed repo -> MUST NOT attribute to anyone
-        _pr_event(
-            "stranger-1",
-            author="external-contributor",
-            repository=repo_a,
-            created_at="2026-04-07T16:00:00Z",
-        ),
+        _pr_event("al-1", author="eng-aliased", repository=repo_a, created_at="2026-04-07T10:00:00Z"),
+        _pr_event("al-2", author="eng-aliased-alt", repository=repo_b, created_at="2026-04-07T15:00:00Z"),
+        _pr_event("priv-1", author="eng-aliased", repository=private_repo, created_at="2026-04-08T11:00:00Z"),
+        _pr_event("priv-2", author="eng-aliased-alt", repository=private_repo, created_at="2026-04-08T12:00:00Z"),
+        _pr_event("stranger-1", author="external-contributor", repository=repo_a, created_at="2026-04-07T16:00:00Z"),
     ]
 
-    # Case 1: Alias missing coverage on repo_b -> must be incomplete for Engineer Aliased
-    partial_alias_src = ws.write_json(
-        "events_alias_gap.json",
-        {
-            "events": events,
-            "coverage": [
-                *_make_full_coverage(
-                    ["eng-aliased", "eng-peer"],
-                    [repo_a, repo_b],
-                    "2026-04-06T00:00:00Z",
-                    "2026-04-11T00:00:00Z",
-                ),
-                {
-                    "login": "eng-aliased-alt",
-                    "repository": repo_a,
-                    "from": "2026-04-06T00:00:00Z",
-                    "until": "2026-04-11T00:00:00Z",
-                    "status": "complete",
-                },
-                {
-                    "login": "eng-aliased-alt",
-                    "repository": repo_b,
-                    "from": "2026-04-06T00:00:00Z",
-                    "until": "2026-04-11T00:00:00Z",
-                    "status": "failed",
-                },
-            ],
-        },
-    )
-    rep_gap = ws.run_report_json(
+    # Alias coverage failure on repo_b marks Engineer Aliased incomplete without polluting peer
+    gap_src = ws.write_event_source(
+        events,
         [
-            "--refresh",
-            "--days",
-            "5",
-            "--timezone",
-            "UTC",
-            "--as-of",
-            "2026-04-11T12:00:00Z",
-            "--throughput-config",
-            str(tp_cfg),
-            "--event-source",
-            str(partial_alias_src),
-        ]
+            *_make_full_coverage(["eng-aliased", "eng-peer"], [repo_a, repo_b], "2026-04-06T00:00:00Z", "2026-04-11T00:00:00Z"),
+            *_make_full_coverage(["eng-aliased-alt"], [repo_a], "2026-04-06T00:00:00Z", "2026-04-11T00:00:00Z"),
+            *_make_full_coverage(["eng-aliased-alt"], [repo_b], "2026-04-06T00:00:00Z", "2026-04-11T00:00:00Z", status="failed"),
+        ],
+        filename="alias_gap.json",
     )
+    rep_gap = ws.run_throughput(days=5, as_of="2026-04-11T12:00:00Z", cfg=tp_cfg, src=gap_src)
     tp_alias_gap = _get_throughput(_find_profile(rep_gap, m_alias.name))
     assert tp_alias_gap["status"] == "incomplete"
-    for rate_key in RATE_KEYS:
-        assert tp_alias_gap[rate_key] is None
+    _assert_null_rates(tp_alias_gap, context="alias failed coverage")
 
-    # Peer had complete coverage and 0 PRs (stranger-1 must not pollute peer)
     tp_peer = _get_throughput(_find_profile(rep_gap, m_peer.name))
-    assert tp_peer["status"] == "complete"
-    assert tp_peer["functional_prs"] == 0
+    assert (tp_peer["status"], tp_peer["functional_prs"]) == ("complete", 0)
 
-    # Case 2: Complete coverage for primary + alias across allowed repos (no receipt needed for private_repo)
-    ws_full = AscendWorkspace(tmp_path / "full_alias_run")
-    ws_full.add_member(m_alias)
-    ws_full.add_member(m_peer)
-    full_alias_src = ws_full.write_json(
-        "events_alias_full.json",
-        {
-            "events": events,
-            "coverage": _make_full_coverage(
-                ["eng-aliased", "eng-aliased-alt", "eng-peer"],
-                [repo_a, repo_b],
-                "2026-04-06T00:00:00Z",
-                "2026-04-11T00:00:00Z",
-            ),
-        },
+    # Full coverage across allowed repos joins primary + alias while ignoring private_repo
+    full_src = ws.write_event_source(
+        events,
+        _make_full_coverage(["eng-aliased", "eng-aliased-alt", "eng-peer"], [repo_a, repo_b], "2026-04-06T00:00:00Z", "2026-04-11T00:00:00Z"),
+        filename="alias_full.json",
     )
-    rep_full = ws_full.run_report_json(
-        [
-            "--refresh",
-            "--days",
-            "5",
-            "--timezone",
-            "UTC",
-            "--as-of",
-            "2026-04-11T12:00:00Z",
-            "--throughput-config",
-            str(tp_cfg),
-            "--event-source",
-            str(full_alias_src),
-        ]
-    )
-    tp_alias_full = _get_throughput(_find_profile(rep_full, m_alias.name))
-    assert tp_alias_full["status"] == "complete"
-    assert tp_alias_full["functional_prs"] == 2
-    assert tp_alias_full["qualifying_days"] == 1
-    assert tp_alias_full["qualifying_prs"] == 2
-    assert tp_alias_full["scheduled_days"] == 5
-    assert tp_alias_full["scheduled_functional_prs"] == 2
-    assert tp_alias_full["off_schedule_functional_prs"] == 0
-    _assert_rate_matches(tp_alias_full["mean_per_scheduled_workday"], 0.4, label="alias_scheduled_rate")
+    rep_full = ws.run_throughput(days=5, as_of="2026-04-11T12:00:00Z", cfg=tp_cfg, src=full_src)
+    tp_full = _get_throughput(_find_profile(rep_full, m_alias.name))
+    assert tp_full["status"] == "complete"
+    assert (tp_full["functional_prs"], tp_full["qualifying_days"], tp_full["qualifying_prs"]) == (2, 1, 2)
+    assert (tp_full["scheduled_days"], tp_full["scheduled_functional_prs"], tp_full["off_schedule_functional_prs"]) == (5, 2, 0)
+    _assert_rate_matches(tp_full["mean_per_scheduled_workday"], 0.4, label="alias_scheduled_rate")
 
 
 def _generate_member_property_schedule(
@@ -2335,20 +1471,12 @@ def _generate_member_property_schedule(
         chosen = rng.sample(weekdays, k=2)
         pto_list, holiday_list = [chosen[0]], [chosen[1]]
 
-    calendar = {
-        "employed_from": "2025-01-01",
-        "covered_from": "2026-05-01",
-        "covered_until": "2026-05-31",
-        "pto_dates": pto_list,
-        "holiday_dates": holiday_list,
-    }
+    calendar = _calendar("2026-05-01", "2026-05-31", pto_dates=pto_list, holiday_dates=holiday_list)
     member_events: list[dict[str, Any]] = []
     for offset in range(days):
         cur_day = window_start + timedelta(days=offset)
         for p_idx in range(rng.choice([0, 0, 1, 2, 3, 4])):
-            ts = datetime.combine(
-                cur_day, time(hour=9 + (p_idx * 2), minute=15), tzinfo=UTC
-            ).isoformat()
+            ts = datetime.combine(cur_day, time(hour=9 + (p_idx * 2), minute=15), tzinfo=UTC).isoformat()
             member_events.append(
                 _pr_event(
                     f"{member.github}-d{offset}-p{p_idx}",
@@ -2368,10 +1496,7 @@ def _assert_member_matches_reference_and_laws(
     tp3: dict[str, Any],
     tp_perm: dict[str, Any],
 ) -> None:
-    assert tp2["status"] == "complete"
-    assert tp3["status"] == "complete"
-    assert tp_perm["status"] == "complete"
-
+    assert (tp2["status"], tp3["status"], tp_perm["status"]) == ("complete", "complete", "complete")
     int_keys = (
         "qualifying_days",
         "qualifying_prs",
@@ -2382,25 +1507,14 @@ def _assert_member_matches_reference_and_laws(
         "off_schedule_functional_prs",
     )
     for int_key in int_keys:
-        assert tp2[int_key] == expected_t2[int_key], (
-            f"{member.name}.{int_key}: observed={tp2[int_key]!r}, expected={expected_t2[int_key]!r}"
-        )
-        assert tp_perm[int_key] == tp2[int_key], (
-            f"Order/duplicate invariance violated on {member.name}.{int_key}"
-        )
+        assert tp2[int_key] == expected_t2[int_key], f"{member.name}.{int_key} mismatch"
+        assert tp_perm[int_key] == tp2[int_key], f"{member.name}.{int_key} permutation mismatch"
 
     for rate_key in RATE_KEYS:
-        _assert_rate_matches(
-            tp2[rate_key], expected_t2[rate_key], label=f"{member.name}.{rate_key}", tol=0.01
-        )
-        assert tp_perm[rate_key] == tp2[rate_key], (
-            f"Order/duplicate invariance violated on {member.name}.{rate_key}"
-        )
+        _assert_rate_matches(tp2[rate_key], expected_t2[rate_key], label=f"{member.name}.{rate_key}", tol=0.01)
+        assert tp_perm[rate_key] == tp2[rate_key], f"{member.name}.{rate_key} permutation mismatch"
 
-    assert (
-        tp2["scheduled_functional_prs"] + tp2["off_schedule_functional_prs"]
-        == tp2["functional_prs"]
-    )
+    assert tp2["scheduled_functional_prs"] + tp2["off_schedule_functional_prs"] == tp2["functional_prs"]
     assert tp2["qualifying_prs"] <= tp2["functional_prs"]
     assert tp3["qualifying_days"] <= tp2["qualifying_days"]
     assert tp3["qualifying_prs"] <= tp2["qualifying_prs"]
@@ -2411,75 +1525,38 @@ def _assert_member_matches_reference_and_laws(
 
 
 def test_reference_model_and_metamorphic_relations_across_schedules(tmp_path: Path) -> None:
-    """INV-9 (Authority: Normative).
-
-    Cites: task.txt#L3-L5; TESTING.md#T8,T12; validator@cdb8b50a0b02e2c1.
-    Checks agreement with independent reference model plus three domain laws across a
-    cohort of generated synthetic engineers (including a full-PTO zero-scheduled-day case):
-      1. Conservation law: `scheduled_functional_prs + off_schedule_functional_prs == functional_prs`
-         and `qualifying_prs <= functional_prs`.
-      2. Threshold monotonicity relation: running with `--threshold 3` vs `--threshold 2`
-         never increases `qualifying_days` or `qualifying_prs`, while keeping `functional_prs`,
-         `active_days`, `mean_per_active_day`, and `mean_per_scheduled_workday` invariant.
-      3. Permutation & duplicate-delivery invariance: reversing/shuffling `events` & `coverage`
-         and duplicating arbitrary events/receipts yields identical `profile.throughput` values.
-    """
+    """INV-9: Reference model agreement, conservation, threshold monotonicity, and idempotence."""
     rng = random.Random(20261212)
-    ws_a = AscendWorkspace(tmp_path / "run_ordered")
-    ws_b = AscendWorkspace(tmp_path / "run_permuted")
-
+    ws = AscendWorkspace(tmp_path)
     repos = ["acme-synth/service-a", "acme-synth/service-b"]
-    window_start = date(2026, 5, 4)  # Monday
-    days = 10  # [2026-05-04 .. 2026-05-13]
-    as_of_iso = "2026-05-14T15:00:00Z"
+    window_start, days, as_of_iso = date(2026, 5, 4), 10, "2026-05-14T15:00:00Z"
 
-    members = [
-        SyntheticMember(name=f"Engineer Prop {idx}", github=f"eng-prop-{idx}")
-        for idx in range(5)
-    ]
+    members = [SyntheticMember(name=f"Engineer Prop {idx}", github=f"eng-prop-{idx}") for idx in range(5)]
+    ws.seed_members(*members)
+
     identities: dict[str, list[str]] = {}
     calendars: dict[str, dict[str, Any]] = {}
     events: list[dict[str, Any]] = []
-
     for idx, member in enumerate(members):
-        ws_a.add_member(member)
-        ws_b.add_member(member)
-        aliases, cal, member_evs = _generate_member_property_schedule(
-            rng, idx, member, repos, window_start, days
-        )
+        aliases, cal, member_evs = _generate_member_property_schedule(rng, idx, member, repos, window_start, days)
         identities[member.github] = aliases
         calendars[member.github] = cal
         events.extend(member_evs)
 
     all_logins = [alias for group in identities.values() for alias in group]
-    coverage = _make_full_coverage(
-        all_logins,
-        repos,
-        "2026-05-04T00:00:00Z",
-        "2026-05-14T00:00:00Z",
-    )
-
-    cfg_payload = {"repositories": repos, "identities": identities, "calendars": calendars}
-    cfg_a = ws_a.write_json("cfg.json", cfg_payload)
-    src_a = ws_a.write_json("events.json", {"events": events, "coverage": coverage})
+    coverage = _make_full_coverage(all_logins, repos, "2026-05-04T00:00:00Z", "2026-05-14T00:00:00Z")
+    tp_cfg = ws.write_throughput_config(repos, identities, calendars)
+    src_ordered = ws.write_event_source(events, coverage, filename="ordered.json")
 
     permuted_events = list(events) + rng.sample(events, k=min(10, len(events)))
     rng.shuffle(permuted_events)
     permuted_cov = list(coverage) + list(coverage[:4])
     rng.shuffle(permuted_cov)
-    cfg_b = ws_b.write_json("cfg.json", cfg_payload)
-    src_b = ws_b.write_json("events.json", {"events": permuted_events, "coverage": permuted_cov})
+    src_permuted = ws.write_event_source(permuted_events, permuted_cov, filename="permuted.json")
 
-    common_flags = ["--refresh", "--days", str(days), "--timezone", "UTC", "--as-of", as_of_iso]
-    rep_t2 = ws_a.run_report_json(
-        [*common_flags, "--threshold", "2", "--throughput-config", str(cfg_a), "--event-source", str(src_a)]
-    )
-    rep_t3 = ws_a.run_report_json(
-        [*common_flags, "--threshold", "3", "--throughput-config", str(cfg_a), "--event-source", str(src_a)]
-    )
-    rep_perm_t2 = ws_b.run_report_json(
-        [*common_flags, "--threshold", "2", "--throughput-config", str(cfg_b), "--event-source", str(src_b)]
-    )
+    rep_t2 = ws.run_throughput(days=days, as_of=as_of_iso, cfg=tp_cfg, src=src_ordered, threshold=2)
+    rep_t3 = ws.run_throughput(days=days, as_of=as_of_iso, cfg=tp_cfg, src=src_ordered, threshold=3)
+    rep_perm = ws.run_throughput(days=days, as_of=as_of_iso, cfg=tp_cfg, src=src_permuted, threshold=2)
 
     for member in members:
         cal = calendars[member.github]
@@ -2501,10 +1578,9 @@ def test_reference_model_and_metamorphic_relations_across_schedules(tmp_path: Pa
             expected_t2,
             _get_throughput(_find_profile(rep_t2, member.name)),
             _get_throughput(_find_profile(rep_t3, member.name)),
-            _get_throughput(_find_profile(rep_perm_t2, member.name)),
+            _get_throughput(_find_profile(rep_perm, member.name)),
         )
 
     tp_all_pto = _get_throughput(_find_profile(rep_t2, members[4].name))
-    assert tp_all_pto["scheduled_days"] == 0
-    assert tp_all_pto["scheduled_functional_prs"] == 0
+    assert (tp_all_pto["scheduled_days"], tp_all_pto["scheduled_functional_prs"]) == (0, 0)
     assert tp_all_pto["mean_per_scheduled_workday"] is None

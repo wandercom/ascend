@@ -23,8 +23,15 @@ def instant(value):
 
 
 def classify(event):
-    if re.match(r"^(?:chore(?:\([^)]*\))?:\s*)?(?:roll[ -]?out|bump|release)(?:\s|:|$)",
-                event.get("title", ""), re.I):
+    title = event.get("title", "").strip()
+    labels = event.get("labels") or []
+    markers = {"mechanical", "mechanical-rollout", "mechanical rollout", "rollout"}
+    if (event.get("mechanical_rollout") is True or event.get("classification") in markers
+            or any((label.get("name", "") if isinstance(label, dict) else str(label)).lower() in markers
+                   for label in labels)
+            or re.match(r"^(?:\[(?:mechanical(?:[ -]rollout)?|rollout)\])", title, re.I)
+            or re.match(r"^(?:(?:\[[^\]]+\]|[\w.-]+(?:\([^)]*\))?:)\s*)*"
+                        r"(?:mechanical[ -]+)?(?:roll[ -]?out|bump|release)(?:\s|:|$)", title, re.I)):
         return "excluded"
     files = event.get("changed_files")
     if not isinstance(files, list) or not files or not all(isinstance(path, str) and path for path in files):
@@ -118,7 +125,8 @@ def collect(login, repositories, start, end, access):
             for identity, (repo, item) in found.items():
                 files = gh_api(f"repos/{repo}/pulls/{int(item['number'])}/files", "per_page=100")
                 events.append(dict(id=identity, author=login, repository=repo, created_at=item["created_at"],
-                                   title=item["title"], changed_files=[row["filename"] for row in files]
+                                   title=item["title"], labels=item.get("labels", []),
+                                   changed_files=[row["filename"] for row in files]
                                    if len(files) < 100 else []))
         except API_ERRORS:
             status = "failed"
@@ -149,7 +157,7 @@ def throughput_reports(args, members, conn):
 
 def _reports(args, members, conn):
     reports = {member["id"]: dict.fromkeys(FIELDS) | dict(status="unavailable", coverage=[],
-               classification_counts={}) for member in members}
+               classification_counts={}, calendar_status="unavailable") for member in members}
     if not getattr(args, "refresh", False) or not getattr(args, "throughput_config", None):
         return reports
     if not 1 <= args.days <= 366 or args.threshold < 1:
@@ -163,6 +171,11 @@ def _reports(args, members, conn):
     if not isinstance(config["repositories"], list) or not config["repositories"]:
         raise ValueError()
     repos = sorted({repo.lower() for repo in config["repositories"]})
+    if not args.event_source:
+        from ascend.config import load_config
+        orgs = [config.get("github_org"), load_config().github_org]
+        if any(repo.split("/")[0] != org.lower() for org in orgs if org for repo in repos):
+            raise ValueError()
     if any(not re.fullmatch(r"[a-z0-9-]+/[a-z0-9_.-]+", repo) or repo.split("/")[1] in {".", ".."}
            for repo in repos):
         raise ValueError("invalid repository")
@@ -185,6 +198,10 @@ def _reports(args, members, conn):
         report.update(status="incomplete", threshold=args.threshold, timezone=args.timezone,
                      as_of=as_of.isoformat(), events=[], calendar_status="unavailable",
                      window_from=start.isoformat(), window_until=end.isoformat())
+        schedule = scheduled(calendars.get(primary, {}), dates)
+        if primary in calendars:
+            report["calendar_status"] = "complete" if schedule is not None else "incomplete"
+            report["scheduled_days"] = len(schedule) if schedule is not None else None
         if not repos or not all(re.fullmatch(r"[a-z0-9-]+", login) and owners[login] == {member["id"]}
                                 for login in logins):
             continue
@@ -205,6 +222,8 @@ def _reports(args, members, conn):
             for repo in repos:
                 intervals = []
                 failures = set()
+                failed_at = []
+                full_at = []
                 windows = []
                 for row in receipts:
                     if not isinstance(row, dict) or not all(isinstance(row.get(key), str)
@@ -220,10 +239,15 @@ def _reports(args, members, conn):
                         continue
                     windows.append({key: row.get(key) for key in ("from", "until", "status", "fetched_at")})
                     if window_start < end and window_end > start:
+                        fetched = instant(row["fetched_at"]) if row.get("fetched_at") else None
                         if row.get("status") == "complete":
                             intervals.append((window_start, window_end))
+                            if fetched and window_start <= start and window_end >= end:
+                                full_at.append(fetched)
                         else:
-                            failures.add(row.get("status") or "unknown")
+                            failed_at.append((fetched, row.get("status") or "unknown"))
+                failures.update(reason for fetched, reason in failed_at
+                                if not fetched or not full_at or max(full_at) <= fetched)
                 cursor = start
                 for left, right in sorted(intervals):
                     if left > cursor:
@@ -294,7 +318,6 @@ def _reports(args, members, conn):
                       qualifying_days=len(qualifying), qualifying_prs=sum(qualifying),
                       mean_per_coding_day=sum(qualifying) / len(qualifying) if qualifying else None,
                       median_per_coding_day=median(qualifying) if qualifying else None)
-        schedule = scheduled(calendars.get(primary, {}), dates)
         if schedule is not None:
             numerator = sum(daily[day] for day in schedule)
             report.update(calendar_status="complete", scheduled_days=len(schedule),

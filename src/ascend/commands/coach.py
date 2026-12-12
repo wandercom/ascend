@@ -1066,6 +1066,10 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
             parts.append(f"{p['member']} · PR throughput {flow['status']} · "
                          f"functional PRs {flow['functional_prs']} · qualifying days {flow['qualifying_days']} · "
                          f"mean/qualifying day {flow['mean_per_coding_day']} · "
+                         f"median/qualifying day {flow['median_per_coding_day']} · "
+                         f"qualifying PRs {flow['qualifying_prs']} · active days {flow['active_days']} · "
+                         f"mean/active day {flow['mean_per_active_day']} · calendar {flow['calendar_status']} · "
+                         f"scheduled PRs {flow['scheduled_functional_prs']} · scheduled days {flow['scheduled_days']} · "
                          f"mean/scheduled day {flow['mean_per_scheduled_workday']} (details in --json)")
         if not p["has_data"]:
             parts.append(f"{p['member'][:21]:<22}{p['level'][:9]:<10}  — no snapshot data in window")

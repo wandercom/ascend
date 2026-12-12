@@ -279,6 +279,35 @@ pytest
 pytest tests/test_tui.py -v
 ```
 
+## Engineering-day PR throughput
+
+Run `ascend report-analysis --refresh --throughput-config scope.json --days 30 --timezone UTC --threshold 2 --json`
+to fetch authored PRs through the authenticated GitHub CLI. Configure `repositories` as an array of
+allowed owner/repository names, `identities` as a roster-login to alias-array mapping, and
+`calendars` as a roster-login to dated calendar mapping. The configured GitHub organization
+bounds the live allowlist. A calendar supplies employed_from, optional inclusive employed_until,
+inclusive covered_from and covered_until, and arrays pto_dates and holiday_dates.
+
+Each refresh reads the full window of completed local dates. Use `--as-of` with an offset-aware
+timestamp to select the reporting boundary. To replay cumulative evidence, supply
+`--event-source FILE` containing both arrays:
+
+```json
+{
+  "events": [{"id":"pr-1","author":"fixture-primary","repository":"fixture-scope/example",
+              "created_at":"2025-03-07T15:00:00Z","title":"Handle empty input","changed_files":["src/reader.py"]}],
+  "coverage": [{"login":"fixture-primary","repository":"fixture-scope/example","status":"complete",
+                "from":"2025-03-07T00:00:00Z","until":"2025-03-08T00:00:00Z","fetched_at":"2025-03-08T01:00:00Z"}]
+}
+```
+
+Include every relevant event and receipt for every alias and repository on each invocation.
+Receipt starts are inclusive and ends exclusive. A newer timestamped complete receipt spanning
+the window can supersede an older failure. Coverage gaps and rate-limit errors suppress rates.
+Refresh evidence is ephemeral. The report retains its usual audit log.
+See [collection limits and synthetic verification](checks/throughput.md).
+
 ## License
+
 
 MIT License. See [LICENSE](LICENSE) for details.
