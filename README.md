@@ -313,3 +313,18 @@ sync behavior. Run independent CLI checks with `PYTHONPATH=src python -m pytest 
 
 
 MIT License. See [LICENSE](LICENSE) for details.
+
+### Work evidence outside throughput
+`report-analysis` can read explicit private receipts from
+`~/.ascend/work-evidence.json` or `--work-evidence FILE`. This is not a
+throughput numerator, score, or evidence of work not in the file.
+
+The envelope is `{"schema":"ascend-work-evidence/1","items":[...]}`. A receipt
+has a stable `id`, the roster GitHub handle as `member`, a timezone-aware
+`at`, a short `summary`, explicit `status`, and `sources` (objects with
+`kind` and `url` for the configured GitHub, Linear, or Slack). Consolidate related
+artifacts under one work receipt. A Slack-only claim is `self_reported`, not
+a verified outcome. Keep merge, deployment, unfinished work, and reported
+operational findings distinct. Keep receipts owner-readable and outside Git.
+The reader selects only the requested roster members and report window;
+unavailable or invalid evidence does not mean zero work.

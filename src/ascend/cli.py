@@ -267,6 +267,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refresh", action="store_true")
     p.add_argument("--throughput-config", metavar="FILE")
     p.add_argument("--event-source", metavar="FILE")
+    p.add_argument("--work-evidence", metavar="FILE", help="Private verified work receipts; separate from metrics")
     p.add_argument("--timezone", default="UTC")
     p.add_argument("--threshold", type=int, default=2)
     p.add_argument("--as-of", metavar="TIMESTAMP")

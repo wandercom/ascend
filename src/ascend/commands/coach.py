@@ -980,6 +980,10 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
 
     from ascend.analysis.throughput import throughput_reports
     throughput = throughput_reports(args, members, conn)
+    from ascend.analysis.work_evidence import read_work_evidence
+    evidence_status, evidence = read_work_evidence(
+        getattr(args, "work_evidence", None), days=days, as_of=getattr(args, "as_of", None),
+    )
     profiles = []
     for m in members:
         agg = _aggregate_member_metrics(conn, m["id"], days)
@@ -1014,6 +1018,7 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
             },
             "frameworks": frameworks_report(_fw_metrics(agg, days), period_days=days),
             "throughput": throughput[m["id"]],
+            "work_evidence": evidence.get((m.get("github") or "").lower(), []),
         })
 
     # Cohort-relative standing: for each dimension, z-score within the member's cohort.
@@ -1043,6 +1048,7 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
     result = {
         "period": f"last_{days}d",
         "engineers": profiles,
+        "work_evidence_status": evidence_status,
         "note": "Comprehensive analysis for every engineer. Metrics shown absolute and "
                 "cohort-relative (z within level/tenure/criticality). catchable-errors is "
                 "not collected (data gap, not proxied).",
@@ -1090,6 +1096,16 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
             f"{mark('stale_hours', mk['stale_hours'], '{:.0f}'):>7}"
             f"{mark('pr_cycle_p85_hours', mk['pr_cycle_p85_hours'], '{:.0f}'):>7}"
         )
+    with_evidence = [p for p in profiles if p["work_evidence"]]
+    if with_evidence:
+        parts.append("\n## Work evidence outside throughput counts")
+        for p in with_evidence:
+            parts.append(f"\n### {p['member']}")
+            for row in p["work_evidence"]:
+                refs = " · ".join(f"[{ref['kind']}]({ref['url']})" for ref in row["sources"])
+                parts.append(f"- {row['status']}: {row['summary']} ({refs})")
+    elif evidence_status != "loaded":
+        parts.append(f"\nWork evidence: {evidence_status}. This is not a finding of no work.")
     parts.append(
         f"\n{len(with_data)}/{len(profiles)} engineers with data. "
         "DORA/SPACE/DX Core 4 per engineer available via --json. "
