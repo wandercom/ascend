@@ -980,10 +980,23 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
 
     from ascend.analysis.throughput import throughput_reports
     throughput = throughput_reports(args, members, conn)
-    from ascend.analysis.work_evidence import read_work_evidence
-    evidence_status, evidence = read_work_evidence(
-        getattr(args, "work_evidence", None), days=days, as_of=getattr(args, "as_of", None),
-    )
+    evidence_status, evidence, unmatched = "not_requested", {}, []
+    if getattr(args, "work_evidence", None):
+        from ascend.analysis.throughput import report_window
+        from ascend.analysis.work_evidence import read_work_evidence
+        try:
+            _, _, ev_start, ev_end = report_window(
+                days, getattr(args, "timezone", None) or "UTC", getattr(args, "as_of", None))
+        except (ValueError, KeyError):
+            raise SystemExit("--as-of needs a UTC offset (for example 2026-07-11T10:00:00Z) "
+                             "and --timezone an IANA zone") from None
+        evidence_status, evidence = read_work_evidence(
+            args.work_evidence, start=ev_start, end=ev_end,
+            scopes={"github": config.github_org, "linear": config.linear_workspace,
+                    "slack": config.slack_workspace},
+        )
+        roster = {(m.get("github") or "").lower() for m in members}
+        unmatched = sorted(set(evidence) - roster)
     profiles = []
     for m in members:
         agg = _aggregate_member_metrics(conn, m["id"], days)
@@ -1049,6 +1062,7 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
         "period": f"last_{days}d",
         "engineers": profiles,
         "work_evidence_status": evidence_status,
+        "work_evidence_unmatched_members": unmatched,
         "note": "Comprehensive analysis for every engineer. Metrics shown absolute and "
                 "cohort-relative (z within level/tenure/criticality). catchable-errors is "
                 "not collected (data gap, not proxied).",
@@ -1104,8 +1118,11 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
             for row in p["work_evidence"]:
                 refs = " · ".join(f"[{ref['kind']}]({ref['url']})" for ref in row["sources"])
                 parts.append(f"- {row['status']}: {row['summary']} ({refs})")
-    elif evidence_status != "loaded":
+    elif evidence_status not in {"loaded", "not_requested"}:
         parts.append(f"\nWork evidence: {evidence_status}. This is not a finding of no work.")
+    if unmatched:
+        parts.append(f"\nWork evidence for {len(unmatched)} handle(s) not in this roster was not "
+                     f"shown: {', '.join(unmatched)}.")
     parts.append(
         f"\n{len(with_data)}/{len(profiles)} engineers with data. "
         "DORA/SPACE/DX Core 4 per engineer available via --json. "

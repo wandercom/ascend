@@ -315,16 +315,30 @@ sync behavior. Run independent CLI checks with `PYTHONPATH=src python -m pytest 
 MIT License. See [LICENSE](LICENSE) for details.
 
 ### Work evidence outside throughput
-`report-analysis` can read explicit private receipts from
-`~/.ascend/work-evidence.json` or `--work-evidence FILE`. This is not a
-throughput numerator, score, or evidence of work not in the file.
+`report-analysis --work-evidence FILE` reads explicit private receipts. Nothing
+is read unless the flag is given. This is not a throughput numerator, score,
+or evidence of work not in the file.
+
+Receipts may link only inside the workspaces named in `~/.ascend/config.yaml`:
+`github_org` (GitHub), `linear_workspace` (`https://linear.app/<workspace>/...`)
+and `slack_workspace` (`https://<workspace>.slack.com/archives/...`). Paths are
+compared segment by segment; a link to another organization, a look-alike name,
+`..`, a query string, a port or plain `http` makes the file invalid. With none
+of the three configured the status is `unconfigured`.
 
 The envelope is `{"schema":"ascend-work-evidence/1","items":[...]}`. A receipt
 has a stable `id`, the roster GitHub handle as `member`, a timezone-aware
 `at`, a short `summary`, explicit `status`, and `sources` (objects with
-`kind` and `url` for the configured GitHub, Linear, or Slack). Consolidate related
-artifacts under one work receipt. A Slack-only claim is `self_reported`, not
-a verified outcome. Keep merge, deployment, unfinished work, and reported
-operational findings distinct. Keep receipts owner-readable and outside Git.
-The reader selects only the requested roster members and report window;
-unavailable or invalid evidence does not mean zero work.
+`kind` and `url`). Consolidate related artifacts under one work receipt.
+`merged` and `deployed` need a GitHub source; `verified` needs a non-Slack
+source; a Slack-only claim is `self_reported`. Keep merge, deployment,
+unfinished work, and reported operational findings distinct. Keep receipts
+owner-readable and outside Git.
+
+The window is the same as throughput's: the `--days` completed calendar days
+in `--timezone` before `--as-of` (which needs a UTC offset); the partial
+current day is excluded. Receipts for handles not in the selected roster are
+listed in `work_evidence_unmatched_members` and in the text report, not
+dropped. `work_evidence_status` is `not_requested`, `unconfigured`,
+`unavailable`, `invalid` or `loaded`; anything but `loaded` does not mean
+zero work.

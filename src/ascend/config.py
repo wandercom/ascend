@@ -45,6 +45,9 @@ class AscendConfig(BaseModel):
     slack_channels: list[str] = []
     slack_bot_token_env: str = "SLACK_BOT_TOKEN"
     github_org: str = ""
+    # Work-evidence receipts must link inside these workspaces (see README).
+    linear_workspace: str = ""
+    slack_workspace: str = ""
     manager_name: Optional[str] = None
 
 

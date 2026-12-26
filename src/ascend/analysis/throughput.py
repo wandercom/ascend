@@ -24,6 +24,20 @@ def instant(value):
     return parsed.astimezone(UTC)
 
 
+def report_window(days, timezone, as_of=None):
+    """Return (as_of, dates, start, end) for the completed timezone-local days before as_of.
+
+    `start` is local midnight of the first date and `end` local midnight of the as_of date,
+    both in UTC; the window is start <= t < end, so the partial current day is excluded.
+    """
+    zone = ZoneInfo(timezone)
+    moment = instant(as_of) if as_of else datetime.now(UTC)
+    today = moment.astimezone(zone).date()
+    dates = [today - timedelta(days=offset) for offset in range(days, 0, -1)]
+    start, end = [datetime.combine(day, time.min, zone).astimezone(UTC) for day in (dates[0], today)]
+    return moment, dates, start, end
+
+
 def classify(event):
     title = event.get("title", "").strip()
     labels = event.get("labels") or []
@@ -226,10 +240,7 @@ def _reports(args, members, conn):
         raise ValueError("throughput requires 1–366 days and a positive threshold")
     config = json.loads(Path(args.throughput_config).read_text())
     zone = ZoneInfo(args.timezone)
-    as_of = instant(args.as_of) if args.as_of else datetime.now(UTC)
-    today = as_of.astimezone(zone).date()
-    dates = [today - timedelta(days=offset) for offset in range(args.days, 0, -1)]
-    start, end = [datetime.combine(day, time.min, zone).astimezone(UTC) for day in (dates[0], today)]
+    as_of, dates, start, end = report_window(args.days, args.timezone, args.as_of)
     if not isinstance(config["repositories"], list) or not config["repositories"]:
         raise ValueError()
     repos = sorted({repo.lower() for repo in config["repositories"]})

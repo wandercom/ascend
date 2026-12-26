@@ -16,6 +16,11 @@ default_lookback_hours: 24
 # GitHub
 github_org: ""
 
+# Work-evidence receipt scopes: links must be https://linear.app/<linear_workspace>/...
+# and https://<slack_workspace>.slack.com/archives/...; GitHub links use github_org.
+linear_workspace: ""
+slack_workspace: ""
+
 # Linear — set env var name and team IDs
 linear_api_key_env: LINEAR_API_KEY
 linear_team_id: ""
