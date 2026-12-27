@@ -114,6 +114,14 @@ def _graphql(
     return None
 
 
+class IssueBatch(list[dict[str, Any]]):
+    """Existing list result with an explicit pagination-completeness receipt."""
+
+    def __init__(self, values: list[dict[str, Any]], *, coverage_complete: bool = False):
+        super().__init__(values)
+        self.coverage_complete = coverage_complete
+
+
 def fetch_recent_issues(
     api_key: str, team_id: str, since: datetime
 ) -> list[dict[str, Any]]:
@@ -121,22 +129,38 @@ def fetch_recent_issues(
     since_str = since.strftime("%Y-%m-%dT%H:%M:%S.000Z")
     all_issues: list[dict[str, Any]] = []
     cursor = None
+    seen_cursors: set[str] = set()
+    complete = False
 
     while True:
         variables: dict[str, Any] = {"teamId": team_id, "after": since_str, "first": 50}
         if cursor:
             variables["cursor"] = cursor
         result = _graphql(api_key, _RECENT_ISSUES_QUERY, variables)
-        if result is None:
+        if not isinstance(result, dict):
             break
-        issues_data = result.get("issues", {})
-        all_issues.extend(issues_data.get("nodes", []))
-        page_info = issues_data.get("pageInfo", {})
-        if page_info.get("hasNextPage") and page_info.get("endCursor"):
-            cursor = page_info["endCursor"]
-        else:
+        issues_data = result.get("issues")
+        if not isinstance(issues_data, dict):
             break
-    return all_issues
+        nodes = issues_data.get("nodes")
+        if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
+            break
+        all_issues.extend(nodes)
+        page_info = issues_data.get("pageInfo")
+        if not isinstance(page_info, dict):
+            break
+        has_next = page_info.get("hasNextPage")
+        if has_next is False:
+            complete = True
+            break
+        if has_next is not True:
+            break
+        next_cursor = page_info.get("endCursor")
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    return IssueBatch(all_issues, coverage_complete=complete)
 
 
 def fetch_all_issues(api_key: str, team_id: str) -> list[dict[str, Any]]:
@@ -167,10 +191,10 @@ def fetch_member_issues(
     """Fetch issues assigned to a specific member."""
     all_issues = fetch_recent_issues(api_key, team_id, since)
     member_lower = member_name.lower()
-    return [
-        i for i in all_issues
-        if _assignee_matches(i, member_lower)
-    ]
+    return IssueBatch(
+        [i for i in all_issues if _assignee_matches(i, member_lower)],
+        coverage_complete=getattr(all_issues, "coverage_complete", False) is True,
+    )
 
 
 def match_issues(

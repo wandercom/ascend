@@ -61,7 +61,10 @@ class TestFabricatedAvailability(unittest.TestCase):
         modules["ascend.integrations.codestats"].test_ratio = lambda _: 0.0
         linear = modules["ascend.integrations.linear"]
         linear.get_effective_team_ids = lambda _: ["fixture-team"]
-        linear.fetch_member_issues = lambda *args: []
+        class ObservedIssues(list):
+            coverage_complete = True
+
+        linear.fetch_member_issues = lambda *args: ObservedIssues()
         linear.bug_share = lambda _: 0.0
         linear.count_reopened = lambda *args: 0
         conn = sqlite3.connect(":memory:")
@@ -89,7 +92,9 @@ class TestFabricatedAvailability(unittest.TestCase):
 
     @staticmethod
     def empty():
-        return {"error": None, "commits": [], "prs": {"open": [], "merged": []}}
+        return {"error": None, "coverage_complete": True, "commits": [],
+                "prs": {"open": [], "merged": []}, "reviews_given": 0,
+                "coauthored_commits": 0}
 
     def render(self, row):
         captured = []
@@ -109,7 +114,7 @@ class TestFabricatedAvailability(unittest.TestCase):
         return captured[0]
 
     def assert_missing_trends(self, result):
-        self.assertNotEqual(result["status"], "Quiet")
+        self.assertEqual(result["status"], "Unknown")
         for key in ("velocity", "momentum", "avg_score"):
             self.assertIsNone(result[key])
 

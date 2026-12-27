@@ -132,12 +132,13 @@ def take_snapshot(
                 metrics["coauthored_commits"] = gh_data.get("coauthored_commits", 0)
                 if (
                     not missing_prefetch
+                    and gh_data.get("coverage_complete") is True
                     and "error" in gh_data
                     and isinstance(gh_data.get("commits"), list)
                     and isinstance(prs.get("open"), list)
                     and isinstance(prs.get("merged"), list)
                     and all(
-                        type(metrics[k]) is int and metrics[k] >= 0
+                        type(gh_data.get(k)) is int and gh_data[k] >= 0
                         for k in ("reviews_given", "coauthored_commits")
                     )
                 ):
@@ -204,8 +205,10 @@ def take_snapshot(
             )
             team_ids = get_effective_team_ids(config)
             all_issues: list[dict] = []
+            team_receipts: list[bool | None] = []
             for team_id in team_ids:
                 issues = fetch_member_issues(linear_api_key, team_id, member_name, since)
+                team_receipts.append(getattr(issues, "coverage_complete", None))
                 all_issues.extend(issues)
                 for issue in issues:
                     state = (issue.get("state", {}).get("name", "") or "").lower()
@@ -220,8 +223,10 @@ def take_snapshot(
                     )
                 except Exception as e:
                     errors.append(f"linear reopened: {e}")
-            if team_ids:
+            if team_receipts and all(receipt is True for receipt in team_receipts):
                 availability["linear"] = "observed"
+            elif any(receipt is False for receipt in team_receipts):
+                availability["linear"] = "unavailable"
             else:
                 availability["linear"] = "unknown"
             # Bug-fix share (§1.D) across all issues touched this window.
