@@ -111,13 +111,15 @@ class TestReportPerformance:
         assert data["member"] == "Alice"
         assert data["snapshots_count"] == 0
         assert data["status"] == "No Data"
-        assert data["metrics"]["commits_count"] == 0
+        assert data["metrics"]["commits_count"] is None
 
     def test_with_snapshots(self, isolated_home):
         _init_with_member()
         today = datetime.now().strftime("%Y-%m-%d")
         _add_snapshot(isolated_home, 1, today, {
             "commits_count": 5, "prs_opened": 2, "prs_merged": 1,
+            "source_availability": {"github": "observed", "linear": "observed"},
+            "reviews_given": 0, "coauthored_commits": 0,
             "issues_completed": 3, "issues_in_progress": 1,
         }, 20.0)
         data = _capture_json(["report", "performance", "--member", "Alice"])
@@ -174,10 +176,14 @@ class TestReportPerformance:
         _init_with_member()
         _add_snapshot(isolated_home, 1, "2025-01-10", {
             "commits_count": 3, "prs_opened": 0, "prs_merged": 0,
+            "source_availability": {"github": "observed", "linear": "observed"},
+            "reviews_given": 0, "coauthored_commits": 0,
             "issues_completed": 0, "issues_in_progress": 0,
         }, 3.0)
         _add_snapshot(isolated_home, 1, "2025-01-20", {
             "commits_count": 5, "prs_opened": 0, "prs_merged": 0,
+            "source_availability": {"github": "observed", "linear": "observed"},
+            "reviews_given": 0, "coauthored_commits": 0,
             "issues_completed": 0, "issues_in_progress": 0,
         }, 5.0)
         data = _capture_json([

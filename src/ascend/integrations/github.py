@@ -143,7 +143,15 @@ def fetch_prs(
         # Re-filter merged PRs for the current time window
         merged = [pr for pr in cached.get("all_merged", [])
                   if _is_within_window(pr, since, until=until)]
-        return {"error": cached.get("error"), "open": cached.get("open", []), "merged": merged}
+        complete = (
+            cached.get("coverage_complete") is True
+            and cached.get("coverage_since") == since
+            and cached.get("coverage_until") == until
+        )
+        return {
+            "error": cached.get("error"), "open": cached.get("open", []), "merged": merged,
+            "coverage_complete": complete,
+        }
 
     fields = "number,title,author,state,createdAt,updatedAt,mergedAt,closedAt,reviewDecision,latestReviews,mergedBy,url"
 
@@ -161,15 +169,40 @@ def fetch_prs(
 
     if rc_open != 0 and rc_merged != 0:
         err = (stderr_open or stderr_merged).strip()
-        _pr_cache[repo_slug] = {"error": err, "open": [], "all_merged": []}
-        return {"error": err, "open": [], "merged": []}
+        _pr_cache[repo_slug] = {
+            "error": err, "open": [], "all_merged": [], "coverage_complete": False,
+        }
+        return {"error": err, "open": [], "merged": [], "coverage_complete": False}
 
     open_prs = _parse_pr_list(stdout_open) if rc_open == 0 else []
     all_merged = _parse_pr_list(stdout_merged) if rc_merged == 0 else []
     merged_prs = [pr for pr in all_merged if _is_within_window(pr, since, until=until)]
 
-    _pr_cache[repo_slug] = {"error": None, "open": open_prs, "all_merged": all_merged}
-    return {"error": None, "open": open_prs, "merged": merged_prs}
+    complete = (
+        rc_open == rc_merged == 0
+        and _pr_list_complete(stdout_open)
+        and _pr_list_complete(stdout_merged)
+    )
+    _pr_cache[repo_slug] = {
+        "error": None, "open": open_prs, "all_merged": all_merged,
+        "coverage_complete": complete, "coverage_since": since, "coverage_until": until,
+    }
+    return {
+        "error": None, "open": open_prs, "merged": merged_prs,
+        "coverage_complete": complete,
+    }
+
+
+def _pr_list_complete(stdout: str) -> bool:
+    """The existing bounded gh read is only complete below its 100-row limit."""
+    try:
+        rows = json.loads(stdout)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return (
+        isinstance(rows, list) and len(rows) < 100
+        and all(isinstance(row, dict) for row in rows)
+    )
 
 
 def clear_pr_cache() -> None:
@@ -189,8 +222,13 @@ def fetch_all_github(
     """
     repos_path = Path(repos_dir)
     if not repos_path.exists():
-        return {m["github"]: {"error": f"repos_dir not found", "commits": [], "prs": {"open": [], "merged": []}}
-                for m in members}
+        return {
+            m["github"]: {
+                "error": "repos_dir not found", "commits": [], "prs": {"open": [], "merged": []},
+                "coverage_complete": False,
+            }
+            for m in members
+        }
 
     handles = {m["github"] for m in members if m.get("github")}
     result: dict[str, dict[str, Any]] = {
@@ -224,13 +262,18 @@ def fetch_all_github(
         if e.is_dir() and (e / ".git").exists()
     )
 
+    # The receipt describes only the discovered, declared local repositories,
+    # not all repositories in the organization or unrequested provider data.
+    complete = bool(repo_dirs)
     # Fetch all repos in parallel so git log sees latest remote state
     if not skip_fetch:
-        def _fetch_repo(repo: Path) -> None:
-            _run_cmd(["git", "-C", str(repo), "fetch", "--all", "-q"], timeout=30)
+        def _fetch_repo(repo: Path) -> bool:
+            _, _, rc = _run_cmd(["git", "-C", str(repo), "fetch", "--all", "-q"], timeout=30)
+            return rc == 0
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            pool.map(_fetch_repo, repo_dirs)
+            fetch_results = list(pool.map(_fetch_repo, repo_dirs))
+        complete = complete and all(fetch_results)
 
     touch_index: dict[tuple[str, str], list[tuple[int, Any, bool]]] = defaultdict(list)
 
@@ -248,6 +291,8 @@ def fetch_all_github(
         if until:
             log_cmd.insert(-1, f"--until={until.strftime('%Y-%m-%dT%H:%M:%S')}")
         stdout, _, rc = _run_cmd(log_cmd)
+        if rc != 0:
+            complete = False
         if rc == 0:
             for c in _parse_commit_records(stdout):
                 h = c["hash"][:8]
@@ -292,6 +337,8 @@ def fetch_all_github(
         # Fetch PRs once per repo (cached)
         repo_slug = f"{github_org}/{entry.name}"
         pr_result = fetch_prs(repo_slug, since, until=until)
+        if pr_result.get("coverage_complete") is not True or pr_result.get("error"):
+            complete = False
         if pr_result.get("error"):
             continue
 
@@ -323,6 +370,8 @@ def fetch_all_github(
                     result[author]["prs_merged_without_human_approval"] += 1
 
     _tally_rework_and_foundation(touch_index, result)
+    for row in result.values():
+        row["coverage_complete"] = complete
     return result
 
 
@@ -342,6 +391,7 @@ def fetch_member_github(
     )
     return results.get(github_handle, {
         "error": None, "commits": [], "prs": {"open": [], "merged": []},
+        "coverage_complete": False,
         "reviews_given": 0, "coauthored_commits": 0,
         "reviews_cross_repo": 0, "review_criticality_sum": 0.0,
         "prs_merged_without_human_approval": 0, "prs_merged_total": 0,
@@ -356,6 +406,8 @@ def _parse_pr_list(stdout: str) -> list[dict[str, Any]]:
     try:
         prs = json.loads(stdout) if stdout.strip() else []
     except json.JSONDecodeError:
+        return []
+    if not isinstance(prs, list) or not all(isinstance(pr, dict) for pr in prs):
         return []
 
     result = []

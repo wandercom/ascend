@@ -194,6 +194,78 @@ def _get_team_members(conn: sqlite3.Connection, team_name: str) -> tuple[Optiona
     return team, members
 
 
+# Only the selected performance report interprets availability, leaving legacy
+# snapshot storage and other consumers' contracts unchanged.
+_PERFORMANCE_SOURCE_KEYS = {
+    "github": ("commits_count", "prs_opened", "prs_merged", "reviews_given", "coauthored_commits"),
+    "linear": ("issues_completed", "issues_in_progress"),
+}
+_AVAILABILITY_STATES = ("observed", "unavailable", "skipped", "unknown")
+
+
+def _performance_availability(snapshots: list[dict]) -> dict[str, dict[str, int]]:
+    coverage = {
+        source: dict.fromkeys(_AVAILABILITY_STATES, 0)
+        for source in _PERFORMANCE_SOURCE_KEYS
+    }
+    for snapshot in snapshots:
+        metrics = snapshot.get("metrics", {})
+        marker = metrics.get("source_availability")
+        for source, keys in _PERFORMANCE_SOURCE_KEYS.items():
+            state = marker.get(source) if isinstance(marker, dict) else None
+            if state not in _AVAILABILITY_STATES:
+                state = "unknown"
+            if state == "observed" and not all(
+                type(metrics.get(key)) is int and metrics[key] >= 0 for key in keys
+            ):
+                state = "unknown"
+            coverage[source][state] += 1
+    return coverage
+
+
+def _performance_activity(snapshots: list[dict], flags: list[str]) -> dict[str, Any]:
+    coverage = _performance_availability(snapshots)
+    complete = {
+        source: bool(snapshots) and counts["observed"] == len(snapshots)
+        for source, counts in coverage.items()
+    }
+    metrics: dict[str, int | None] = {}
+    for source, keys in _PERFORMANCE_SOURCE_KEYS.items():
+        if complete[source]:
+            # Preserve the existing sums for event counters and maxima for
+            # point-in-time counters, without reading an unavailable source.
+            for key in keys:
+                values = [snapshot["metrics"][key] for snapshot in snapshots]
+                metrics[key] = max(values) if key in ("prs_opened", "issues_in_progress") else sum(values)
+        else:
+            metrics.update(dict.fromkeys(keys))
+    scored = all(complete.values()) and all(
+        type(snapshot.get("score")) in (int, float) for snapshot in snapshots
+    )
+    if scored:
+        avg_score = round(sum(s["score"] for s in snapshots) / len(snapshots), 1)
+        velocity = _compute_velocity(snapshots)
+        momentum = _compute_momentum(snapshots)
+        status = _member_status(snapshots, flags)
+    else:
+        avg_score = velocity = momentum = None
+        status = _member_status([], flags)
+        if snapshots and status == "No Data":
+            status = "Unknown"
+    return {
+        "source_availability": coverage,
+        "metrics": metrics,
+        "velocity": velocity,
+        "momentum": momentum,
+        "avg_score": avg_score,
+        "status": status,
+    }
+
+
+def _measured(value: Any) -> Any:
+    return "Unknown" if value is None else value
+
+
 # ---- Report: Performance (individual member) ----
 
 def cmd_report_performance(args: argparse.Namespace) -> None:
@@ -229,11 +301,7 @@ def cmd_report_performance(args: argparse.Namespace) -> None:
         meetings = _get_meetings(conn, m["id"], from_date, to_date)
         open_items = _get_open_items(conn, m["id"])
         flags = _get_flags(conn, m["id"])
-        totals = _aggregate_metrics(snapshots)
-        velocity = _compute_velocity(snapshots)
-        momentum = _compute_momentum(snapshots)
-        status = _member_status(snapshots, flags)
-        avg_score = round(sum(s["score"] for s in snapshots) / len(snapshots), 1) if snapshots else 0
+        activity = _performance_activity(snapshots, flags)
         avg_sentiment = (
             round(sum(mt.get("sentiment_score") or 0 for mt in meetings) / len(meetings), 2)
             if meetings else None
@@ -244,14 +312,10 @@ def cmd_report_performance(args: argparse.Namespace) -> None:
             "member_id": m["id"],
             "github": m.get("github"),
             "title": m.get("title"),
-            "status": status,
             "flags": flags,
             "period": {"from": from_date, "to": to_date},
             "snapshots_count": len(snapshots),
-            "metrics": totals,
-            "velocity": velocity,
-            "momentum": momentum,
-            "avg_score": avg_score,
+            **activity,
             "meetings_count": len(meetings),
             "avg_sentiment": avg_sentiment,
             "open_items_count": len(open_items),
@@ -275,19 +339,22 @@ def cmd_report_performance(args: argparse.Namespace) -> None:
                 parts.append(f"**Flags:** {', '.join(r['flags'])}")
             parts.append("")
             parts.append("### Activity")
-            parts.append(f"- Commits: {r['metrics']['commits_count']}")
-            parts.append(f"- PRs opened: {r['metrics']['prs_opened']}")
-            parts.append(f"- PRs merged: {r['metrics']['prs_merged']}")
-            parts.append(f"- Issues completed: {r['metrics']['issues_completed']}")
-            parts.append(f"- Issues in progress: {r['metrics']['issues_in_progress']}")
-            parts.append(f"- Reviews given on others' PRs (multiplication): {r['metrics'].get('reviews_given', 0)}")
-            parts.append(f"- Co-authored commits on others' work (multiplication): {r['metrics'].get('coauthored_commits', 0)}")
+            for source, counts in r["source_availability"].items():
+                summary = ", ".join(f"{state}: {count}" for state, count in counts.items())
+                parts.append(f"- {source} snapshot availability: {summary}")
+            parts.append(f"- Commits: {_measured(r['metrics']['commits_count'])}")
+            parts.append(f"- PRs opened: {_measured(r['metrics']['prs_opened'])}")
+            parts.append(f"- PRs merged: {_measured(r['metrics']['prs_merged'])}")
+            parts.append(f"- Issues completed: {_measured(r['metrics']['issues_completed'])}")
+            parts.append(f"- Issues in progress: {_measured(r['metrics']['issues_in_progress'])}")
+            parts.append(f"- Reviews given on others' PRs (multiplication): {_measured(r['metrics'].get('reviews_given'))}")
+            parts.append(f"- Co-authored commits on others' work (multiplication): {_measured(r['metrics'].get('coauthored_commits'))}")
             parts.append("")
             parts.append("### Visible Activity")
             parts.append("_Activity index = weighted sum of commits/PRs/issues. An indicator of visible output, not a performance verdict; prevention, multiplication, and craft do not register here._")
-            parts.append(f"- Avg activity index: {r['avg_score']}")
-            parts.append(f"- Velocity (weekly): {r['velocity']}")
-            parts.append(f"- Momentum (4w delta): {r['momentum']}")
+            parts.append(f"- Avg activity index: {_measured(r['avg_score'])}")
+            parts.append(f"- Velocity (weekly): {_measured(r['velocity'])}")
+            parts.append(f"- Momentum (4w delta): {_measured(r['momentum'])}")
             parts.append(f"- Snapshots: {r['snapshots_count']}")
             parts.append("")
             parts.append("### Meetings")
