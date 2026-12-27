@@ -101,10 +101,17 @@ def take_snapshot(
         "prs_merged_without_human_approval": 0,
     }
     errors: list[str] = []
+    # Durable availability of the source counters used in the activity index.
+    # Keep fixed states only; provider error details remain transient.
+    availability = {
+        "github": "unknown" if github_handle else "skipped",
+        "linear": "skipped" if skip_linear else "unavailable",
+    }
 
     # GitHub data
     if github_handle:
         try:
+            missing_prefetch = gh_data_all is not None and not gh_data_all.get(github_handle)
             if gh_data_all is not None:
                 gh_data = gh_data_all.get(github_handle) or {
                     "error": None, "commits": [], "prs": {"open": [], "merged": []},
@@ -123,6 +130,18 @@ def take_snapshot(
                 metrics["prs_merged"] = len(prs.get("merged", []))
                 metrics["reviews_given"] = gh_data.get("reviews_given", 0)
                 metrics["coauthored_commits"] = gh_data.get("coauthored_commits", 0)
+                if (
+                    not missing_prefetch
+                    and "error" in gh_data
+                    and isinstance(gh_data.get("commits"), list)
+                    and isinstance(prs.get("open"), list)
+                    and isinstance(prs.get("merged"), list)
+                    and all(
+                        type(metrics[k]) is int and metrics[k] >= 0
+                        for k in ("reviews_given", "coauthored_commits")
+                    )
+                ):
+                    availability["github"] = "observed"
 
                 lines = gh_data.get("lines") or {}
                 metrics["prod_lines_added"] = lines.get("prod_added", 0)
@@ -170,8 +189,10 @@ def take_snapshot(
                 except Exception as e:
                     errors.append(f"github flow: {e}")
             else:
+                availability["github"] = "unavailable"
                 errors.append(f"github: {gh_data['error']}")
         except Exception as e:
+            availability["github"] = "unavailable"
             errors.append(f"github: {e}")
 
     # Linear data
@@ -199,12 +220,18 @@ def take_snapshot(
                     )
                 except Exception as e:
                     errors.append(f"linear reopened: {e}")
+            if team_ids:
+                availability["linear"] = "observed"
+            else:
+                availability["linear"] = "unknown"
             # Bug-fix share (§1.D) across all issues touched this window.
             metrics["bug_share"] = bug_share(all_issues)
         except Exception as e:
             errors.append(f"linear: {e}")
     else:
         errors.append("linear: API key not set")
+
+    metrics["source_availability"] = availability
 
     # Compute score
     raw_score = sum(metrics[k] * _WEIGHTS[k] for k in _WEIGHTS)
