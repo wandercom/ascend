@@ -114,6 +114,73 @@ ascend tui
 
 Navigate with number keys (1-6), arrow keys, mouse clicks. Press `Ctrl+P` for the command palette, `?` for help.
 
+## How Sync Covers Time
+
+A sync starts where the last successful one ended. Each source (`github`, `linear`,
+`slack`, `snapshots`) keeps a **watermark** in the workspace database: the end of the last
+window it read completely. A run reads from the watermark to the moment it starts, so a
+late, skipped or failed run leaves no hole: the next run covers the same ground. A source
+that has never completed looks back `default_lookback_hours` (24).
+
+```bash
+ascend sync                                  # each source: from its watermark to now
+ascend sync --since 2026-12-01               # from the start of that day (workspace time zone)
+ascend sync --since 2026-12-01T08:00:00Z     # from an exact time (an offset or Z is honoured)
+ascend sync --hours 72                       # the last 72 hours, for this run
+ascend sync snapshot --member alicesmith     # one member; never moves a watermark
+ascend doctor                                # each source's watermark; warns when older than 48h
+```
+
+- **The watermark moves only on success, and only forwards.** `--since` with `--hours`, an
+  unreadable time, or a time in the future is a usage error and nothing is stored. A
+  successful `--hours`/`--since` run that starts *after* the watermark stores its rows but
+  leaves the watermark alone, because the time in between is still uncovered.
+- **Statuses.** `complete`: everything in the window was read. `incomplete`: the read
+  finished but cannot be trusted to hold everything — a pull-request query still returned
+  the 100-row cap for a single second, or `git fetch` failed so local history may be stale.
+  `failed`: a read errored. `not_configured`: no API key, team or channel; this is not a
+  failure. A source that is `incomplete` or `failed` keeps its watermark and says why (in
+  the summary and under `sources` in `--json`), and never holds the other sources back.
+- **Snapshots are stored only when GitHub (and Linear, when configured) were complete.**
+  Otherwise no rows are written for the window, and the later good run writes them once.
+- **Rows are only added, never rewritten.** Each row records the span it covers
+  (`window_start`, `window_end`, UTC) and lies inside one calendar day of the workspace
+  time zone (config `timezone`, an IANA name; empty means this machine's zone). A long gap
+  becomes one row per member per day, quiet days included. Running twice adds no counted
+  work: only time not already stored for a member is written. Reports read a member's rows
+  for one day as one day, so a second run in a day changes no total or average.
+- **Pull requests are never silently truncated.** `gh pr list` returns at most 100 rows; a
+  reply of 100 is split into smaller time ranges and read again.
+- `ascend sync backfill --days N` fills the N whole days before today through the same
+  writer: it adds only what is missing and never moves a watermark.
+
+### Schedule it every day
+
+A weekday-only schedule is safe now (Monday's run reaches back to Friday's), but a daily
+run keeps the watermark fresh and the windows short:
+
+```bash
+ascend schedule add daily-sync "sync" --daily
+```
+
+### Rows written before this change
+
+Older rows have no recorded span and are left exactly as they are. To avoid counting their
+work twice, sync treats such a row as covering the look-back that wrote it: the
+`default_lookback_hours` ending at the moment the row was created. A row that was created
+after its own date (written by the old backfill) covers that UTC day. New rows are never
+stored inside those spans. Only rows whose source is `sync` count; other rows are ignored.
+
+This is an estimate, and it is wrong in two cases, both limited to the first runs after
+the upgrade:
+
+- **The look-back was different then** (a run with `--hours`, or `default_lookback_hours`
+  has changed since). A longer look-back than today's setting means some of that row's
+  time can be counted again; a shorter one means some time before it is skipped.
+- **The day was synced more than once.** The old version replaced the row's figures on the
+  second run but kept the first run's creation time, so the row is taken to end too early
+  and the hours between those two runs can be counted a second time.
+
 ## Command Reference
 
 ### Init & Config
@@ -158,11 +225,12 @@ Navigate with number keys (1-6), arrow keys, mouse clicks. Press `Ctrl+P` for th
 ### Sync
 | Command | Description |
 |---------|-------------|
-| `ascend sync` | Run all integrations + snapshots |
+| `ascend sync` | Run all integrations + snapshots, from each source's watermark (`--since TIME`, `--hours N`, `--member`) |
 | `ascend sync github` | Fetch GitHub commits and PRs |
 | `ascend sync linear` | Fetch Linear issues |
 | `ascend sync slack` | Fetch Slack channel activity |
 | `ascend sync snapshot` | Take performance snapshots |
+| `ascend sync backfill` | Add snapshots for past days that are not stored yet (`--days N`) |
 
 ### Reports
 | Command | Description |
