@@ -91,12 +91,9 @@ class MemberCard(Widget):
             ).fetchone()[0]
 
             # Get avg score from last 30 days
-            from datetime import datetime, timedelta
-            thirty_ago = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-            snapshots = conn.execute(
-                "SELECT score FROM performance_snapshots WHERE member_id = ? AND date >= ?",
-                (member_id, thirty_ago),
-            ).fetchall()
+            from ascend.snapshot_days import member_days
+            from ascend.worktime import days_ago
+            snapshots = member_days(conn, member_id, days_ago(30))  # one per day
             avg_score = 0.0
             if snapshots:
                 scores = [s["score"] or 0 for s in snapshots]

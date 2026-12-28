@@ -79,10 +79,16 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     repos_ok = os.path.isdir(cfg.repos_dir)
     checks.append(("Repos directory", "ok" if repos_ok else "missing", cfg.repos_dir))
 
+    # Sync watermarks: where each source's next sync starts, and whether it is stale
+    watermarks = _watermark_health()
+
     log_operation("doctor")
 
     if getattr(args, "json", False):
-        render_output({"checks": [{"name": c[0], "status": c[1], "detail": c[2]} for c in checks]}, json_mode=True)
+        render_output({
+            "checks": [{"name": c[0], "status": c[1], "detail": c[2]} for c in checks],
+            "watermarks": watermarks,
+        }, json_mode=True)
     else:
         lines = ["## Ascend Doctor\n"]
         all_ok = True
@@ -99,11 +105,47 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             lines.append(f"  [{icon}] {name}: {status}{suffix}")
 
         lines.append("")
+        lines.append("Sync watermarks (the end of each source's last successful sync):")
+        stale = []
+        for source, info in watermarks.items():
+            if info["watermark"] is None:
+                lines.append(f"  [-] {source}: never synced")
+            elif info["stale"]:
+                stale.append(source)
+                lines.append(
+                    f"  [!] {source}: {info['watermark']} — stale, "
+                    f"{info['age_hours']:.0f}h old (more than 48h)"
+                )
+            else:
+                lines.append(f"  [+] {source}: {info['watermark']} ({info['age_hours']:.0f}h old)")
+
+        lines.append("")
         if all_ok:
             lines.append("All checks passed.")
         else:
             lines.append("Some checks failed. Run `ascend init` to fix.")
+        if stale:
+            lines.append(
+                f"Warning: {len(stale)} sync watermark(s) older than 48 hours. Run "
+                "`ascend sync`; it starts where the last successful sync ended."
+            )
         print_report("\n".join(lines))
+
+
+def _watermark_health() -> dict:
+    """Each source's watermark, its age and whether it is stale (older than 48h)."""
+    from ascend import clock
+    from ascend.db import get_connection
+    from ascend.sync_state import watermark_health
+
+    now = clock.now()
+    if not DB_PATH.exists():
+        return watermark_health(None, now)
+    conn = get_connection(DB_PATH)
+    try:
+        return watermark_health(conn, now)
+    finally:
+        conn.close()
 
 
 def cmd_config_show(args: argparse.Namespace) -> None:

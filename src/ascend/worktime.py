@@ -60,7 +60,10 @@ def today(config: Any = None) -> date:
 
 def days_ago(days: int, config: Any = None) -> str:
     """ISO date ``days`` calendar days before today (workspace zone)."""
-    return (today(config) - timedelta(days=days)).isoformat()
+    try:
+        return (today(config) - timedelta(days=days)).isoformat()
+    except OverflowError:  # further back than the calendar goes
+        return date.min.isoformat()
 
 
 def iso_utc(moment: Optional[datetime]) -> Optional[str]:

@@ -496,16 +496,13 @@ def _gather_member_context(member: dict, conn: sqlite3.Connection) -> str:
     if flags:
         parts.append(f"Flags: {', '.join(flags)}")
 
-    # Recent snapshots
-    snapshots = conn.execute(
-        """SELECT date, metrics, score FROM performance_snapshots
-           WHERE member_id = ? ORDER BY date DESC LIMIT 5""",
-        (member["id"],),
-    ).fetchall()
+    # Recent snapshots (the five most recent days)
+    from ascend.snapshot_days import latest_days
+    snapshots = latest_days(conn, member["id"], 5)
     if snapshots:
         parts.append("\nRecent performance:")
         for s in snapshots:
-            metrics = json.loads(s["metrics"]) if s["metrics"] else {}
+            metrics = s["metrics"]
             parts.append(
                 f"  {s['date']}: score={s['score']}, commits={metrics.get('commits_count', 0)}, "
                 f"prs_merged={metrics.get('prs_merged', 0)}, issues={metrics.get('issues_completed', 0)}"

@@ -125,3 +125,39 @@ def merge_days(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         result.append(day)
     result.sort(key=lambda day: (str(day.get("date")), str(day.get("member_id"))))
     return result
+
+
+def member_days(
+    conn: Any, member_id: int, from_date: str, to_date: str | None = None,
+) -> list[dict[str, Any]]:
+    """One member's days from ``from_date`` (to ``to_date`` when given), oldest first."""
+    sql = "SELECT id, date, source, metrics, score FROM performance_snapshots WHERE member_id = ? AND date >= ?"
+    params: list[Any] = [member_id, from_date]
+    if to_date is not None:
+        sql += " AND date <= ?"
+        params.append(to_date)
+    rows = conn.execute(sql + " ORDER BY date, id", params).fetchall()
+    return merge_days(dict(row) for row in rows)
+
+
+def latest_days(conn: Any, member_id: int, limit: int) -> list[dict[str, Any]]:
+    """One member's most recent ``limit`` days with data, newest first."""
+    rows = conn.execute(
+        """SELECT id, date, source, metrics, score FROM performance_snapshots
+           WHERE member_id = ? AND date IN (
+               SELECT DISTINCT date FROM performance_snapshots
+               WHERE member_id = ? ORDER BY date DESC LIMIT ?)
+           ORDER BY date, id""",
+        (member_id, member_id, limit),
+    ).fetchall()
+    return list(reversed(merge_days(dict(row) for row in rows)))
+
+
+def all_days(conn: Any, from_date: str, to_date: str) -> list[dict[str, Any]]:
+    """Every member's days in a date range (each entry carries ``member_id``)."""
+    rows = conn.execute(
+        """SELECT id, member_id, date, source, metrics, score FROM performance_snapshots
+           WHERE date >= ? AND date <= ? ORDER BY date, id""",
+        (from_date, to_date),
+    ).fetchall()
+    return merge_days(dict(row) for row in rows)
