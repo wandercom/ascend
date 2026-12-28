@@ -326,9 +326,10 @@ def _compute_risks(member: dict, conn: sqlite3.Connection) -> dict[str, Any]:
     risk_score = 0
 
     member_id = member["id"]
-    now = datetime.now()
-    thirty_days_ago = (now - timedelta(days=30)).strftime("%Y-%m-%d")
-    seven_days_ago = (now - timedelta(days=7)).strftime("%Y-%m-%d")
+    # "Today" comes from the one clock, in the workspace time zone rows are dated in.
+    from ascend.worktime import days_ago
+    thirty_days_ago = days_ago(30)
+    seven_days_ago = days_ago(7)
 
     # Get flags
     flags = [r["flag"] for r in conn.execute(
@@ -343,12 +344,9 @@ def _compute_risks(member: dict, conn: sqlite3.Connection) -> dict[str, Any]:
         signals.append("on PIP")
         risk_score += 20
 
-    # Performance data (last 30 days)
-    snapshots = conn.execute(
-        """SELECT date, metrics, score FROM performance_snapshots
-           WHERE member_id = ? AND date >= ? ORDER BY date""",
-        (member_id, thirty_days_ago),
-    ).fetchall()
+    # Performance data (last 30 days), one entry per calendar day
+    from ascend.snapshot_days import member_days
+    snapshots = member_days(conn, member_id, thirty_days_ago)
 
     # The snapshot "score" is a visible-activity index (a weighted sum of
     # commits/PRs/issues), NOT a performance verdict. Prevention, multiplication,
@@ -368,7 +366,7 @@ def _compute_risks(member: dict, conn: sqlite3.Connection) -> dict[str, Any]:
         total_reviews = 0
         total_coauthored = 0
         for s in snapshots:
-            m = json.loads(s["metrics"]) if s["metrics"] else {}
+            m = s["metrics"]
             total_reviews += m.get("reviews_given", 0)
             total_coauthored += m.get("coauthored_commits", 0)
         total_multiplication = total_reviews + total_coauthored
@@ -411,11 +409,13 @@ def _compute_risks(member: dict, conn: sqlite3.Connection) -> dict[str, Any]:
             risk_score += 5
 
         # Overwork: high issues_in_progress
-        total_in_progress = 0
-        for s in snapshots:
-            m_data = json.loads(s["metrics"]) if s["metrics"] else {}
-            total_in_progress += m_data.get("issues_in_progress", 0)
-        avg_wip = total_in_progress / len(snapshots)
+        # Averaged over the days that carry the reading; a day without it is
+        # not a day with zero work in progress.
+        wip = [
+            s["metrics"]["issues_in_progress"] for s in snapshots
+            if s["metrics"].get("issues_in_progress") is not None
+        ]
+        avg_wip = (sum(wip) / len(wip)) if wip else 0.0
         if avg_wip > 5:
             signals.append(f"high WIP: avg {avg_wip:.1f} issues in progress")
             risk_score += 10
@@ -515,16 +515,13 @@ def _gather_full_context(member: dict, conn: sqlite3.Connection) -> str:
     if flags:
         parts.append(f"Flags: {', '.join(flags)}")
 
-    # Performance snapshots
-    snapshots = conn.execute(
-        """SELECT date, metrics, score FROM performance_snapshots
-           WHERE member_id = ? ORDER BY date DESC LIMIT 10""",
-        (member["id"],),
-    ).fetchall()
+    # Performance snapshots (the ten most recent days)
+    from ascend.snapshot_days import latest_days
+    snapshots = latest_days(conn, member["id"], 10)
     if snapshots:
         parts.append("\nPerformance snapshots:")
         for s in snapshots:
-            metrics = json.loads(s["metrics"]) if s["metrics"] else {}
+            metrics = s["metrics"]
             # Surface multiplication (reviews given / co-authored) — it is collected but was
             # previously dropped here, so the analysis never saw the work that lands in
             # others' output. Per ANALYSIS_STANDARD.md §1.B this is a decisive dimension.
@@ -650,16 +647,16 @@ def _aggregate_member_metrics(conn: sqlite3.Connection, member_id: int, days: in
     """Aggregate a member's snapshots over the window into one metrics dict.
 
     Sums event-style signals (reopened, merges, commits, reviews); averages rate/latency
-    signals (stale_hours, cycle p85, bug_share) over snapshots that carry them.
-    """
-    from datetime import datetime, timedelta
+    signals (stale_hours, cycle p85, bug_share) over the days that carry them.
 
-    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    rows = conn.execute(
-        """SELECT metrics FROM performance_snapshots
-           WHERE member_id = ? AND date >= ?""",
-        (member_id, since),
-    ).fetchall()
+    The window is the ``days`` calendar days ending today: today and the
+    ``days - 1`` days before it, by the one clock in the workspace time zone.
+    A member's rows for one day are read as one day.
+    """
+    from ascend.snapshot_days import member_days
+    from ascend.worktime import days_ago
+
+    rows = member_days(conn, member_id, days_ago(days - 1, load_config()))
 
     agg = {
         "reopened": 0, "prs_merged": 0, "commits": 0, "reviews_given": 0,
@@ -669,7 +666,7 @@ def _aggregate_member_metrics(conn: sqlite3.Connection, member_id: int, days: in
     stale_vals: list[float] = []
     bug_vals: list[float] = []
     for row in rows:
-        m = json.loads(row["metrics"]) if row["metrics"] else {}
+        m = row["metrics"]
         agg["reopened"] += m.get("reopened", 0) or 0
         agg["prs_merged"] += m.get("prs_merged", 0) or 0
         agg["commits"] += m.get("commits_count", 0) or 0

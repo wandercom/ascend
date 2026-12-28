@@ -106,9 +106,12 @@ def resolve_channel_id(token: str, channel_name: str) -> str | None:
 
 
 def fetch_channel_activity(
-    token: str, channel_name: str, since: datetime
+    token: str, channel_name: str, since: datetime, *, until: datetime | None = None,
 ) -> dict[str, Any]:
-    """Fetch Slack activity for a channel."""
+    """Fetch Slack activity for a channel in ``[since, until)``.
+
+    Without ``until`` the read is open-ended, as before.
+    """
     if not token:
         return {"error": "SLACK_BOT_TOKEN not set", "channel": channel_name,
                 "message_count": 0, "active_threads": 0, "notable": []}
@@ -129,6 +132,8 @@ def fetch_channel_activity(
         params: dict[str, Any] = {
             "channel": channel_id, "oldest": oldest, "limit": 200, "inclusive": "true",
         }
+        if until is not None:
+            params["latest"] = str(until.timestamp())
         if cursor:
             params["cursor"] = cursor
         result = _api(token, "conversations.history", params)
@@ -143,6 +148,11 @@ def fetch_channel_activity(
         else:
             break
 
+    # Slack's bounds are inclusive at both ends; keep the window half-open so a
+    # message on a boundary is counted by exactly one run.
+    if until is not None:
+        all_messages = [m for m in all_messages if _in_window(m, since, until)]
+
     # Filter bot/system messages
     real = [m for m in all_messages
             if m.get("subtype") not in ("channel_join", "channel_leave", "bot_message")]
@@ -154,6 +164,15 @@ def fetch_channel_activity(
         "message_count": len(real), "active_threads": active_threads,
         "notable": notable,
     }
+
+
+def _in_window(message: dict[str, Any], since: datetime, until: datetime) -> bool:
+    """True when the message time is in ``[since, until)`` (kept if unreadable)."""
+    try:
+        stamp = float(message.get("ts", ""))
+    except (TypeError, ValueError):
+        return True
+    return since.timestamp() <= stamp < until.timestamp()
 
 
 def detect_signals(text: str) -> list[str]:

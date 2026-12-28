@@ -8,6 +8,12 @@ import sys
 from ascend import __version__
 
 
+_SINCE_HELP = (
+    "Start the window at TIME: an ISO date (2026-12-01, start of that day in the "
+    "workspace time zone) or an ISO date-time (2026-12-01T08:00:00Z). Not with --hours."
+)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ascend",
@@ -163,32 +169,44 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="JSON output")
 
     # -- sync --
-    p = sub.add_parser("sync", help="Run all integrations and take snapshots")
-    p.add_argument("--member", help="Filter by member")
-    p.add_argument("--hours", type=int, help="Lookback hours")
+    p = sub.add_parser(
+        "sync", help="Run all integrations and take snapshots",
+        description="Each source reads from its stored watermark (the end of its last "
+                    "successful run) to now. --hours or --since set the start for one run.",
+        epilog="examples:\n  ascend sync\n  ascend sync --since 2026-12-01\n"
+               "  ascend sync --since 2026-12-01T08:00:00-06:00 --json\n  ascend sync --hours 72",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--member", help="Filter by member (never moves a watermark)")
+    p.add_argument("--hours", type=int, help="Read the last N hours instead of from the watermark")
+    p.add_argument("--since", metavar="TIME", help=_SINCE_HELP)
     p.add_argument("--json", action="store_true", help="JSON output")
 
     # -- sync-github --
     p = sub.add_parser("sync-github", help="Fetch GitHub data")
-    p.add_argument("--member", help="Filter by member")
-    p.add_argument("--hours", type=int, help="Lookback hours")
+    p.add_argument("--member", help="Filter by member (never moves a watermark)")
+    p.add_argument("--hours", type=int, help="Read the last N hours instead of from the watermark")
+    p.add_argument("--since", metavar="TIME", help=_SINCE_HELP)
     p.add_argument("--json", action="store_true", help="JSON output")
 
     # -- sync-linear --
     p = sub.add_parser("sync-linear", help="Fetch Linear data")
-    p.add_argument("--member", help="Filter by member")
-    p.add_argument("--hours", type=int, help="Lookback hours")
+    p.add_argument("--member", help="Filter by member (never moves a watermark)")
+    p.add_argument("--hours", type=int, help="Read the last N hours instead of from the watermark")
+    p.add_argument("--since", metavar="TIME", help=_SINCE_HELP)
     p.add_argument("--json", action="store_true", help="JSON output")
 
     # -- sync-slack --
     p = sub.add_parser("sync-slack", help="Fetch Slack data")
-    p.add_argument("--hours", type=int, help="Lookback hours")
+    p.add_argument("--hours", type=int, help="Read the last N hours instead of from the watermark")
+    p.add_argument("--since", metavar="TIME", help=_SINCE_HELP)
     p.add_argument("--json", action="store_true", help="JSON output")
 
     # -- sync-snapshot --
     p = sub.add_parser("sync-snapshot", help="Take performance snapshots")
-    p.add_argument("--member", help="Filter by member")
-    p.add_argument("--hours", type=int, help="Lookback hours (default: 24)")
+    p.add_argument("--member", help="Filter by member (never moves a watermark)")
+    p.add_argument("--hours", type=int, help="Read the last N hours instead of from the watermark")
+    p.add_argument("--since", metavar="TIME", help=_SINCE_HELP)
     p.add_argument("--json", action="store_true", help="JSON output")
 
     # -- sync-backfill --
@@ -474,7 +492,21 @@ def _rewrite_args(argv: list[str]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """CLI entry point."""
+    """CLI entry point.
+
+    A time the user gave, or the configured time zone, that cannot be used
+    ends any command with a one-line error and exit code 2.
+    """
+    from ascend.output import exit_with_error
+    from ascend.worktime import TimeError
+    try:
+        _dispatch(argv)
+    except TimeError as exc:
+        exit_with_error(str(exc))
+
+
+def _dispatch(argv: list[str] | None = None) -> None:
+    """Parse the command line and run the command."""
     parser = _build_parser()
 
     raw_args = argv if argv is not None else sys.argv[1:]

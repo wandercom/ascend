@@ -46,6 +46,9 @@ class AscendConfig(BaseModel):
     slack_bot_token_env: str = "SLACK_BOT_TOKEN"
     github_org: str = ""
     manager_name: Optional[str] = None
+    # IANA time zone name (e.g. America/Chicago) that snapshot days are cut in.
+    # Empty means the machine's local zone.
+    timezone: str = ""
 
 
 def load_config(config_path: Optional[Path] = None) -> AscendConfig:

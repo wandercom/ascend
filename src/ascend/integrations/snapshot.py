@@ -49,9 +49,11 @@ def take_snapshot(
     skip_fetch: bool = False,
     gh_data_all: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Take a performance snapshot for a single member.
+    """Take a performance snapshot for a single member (one fixed look-back).
 
-    For backfill, pass explicit since/until/date_str to snapshot a specific day.
+    Kept for callers of this function; ``ascend sync`` and ``sync-backfill``
+    store windowed rows through ``ascend.integrations.window_snapshot``.
+    Pass explicit since/until/date_str to snapshot a specific day.
 
     ``gh_data_all`` is a pre-fetched ``fetch_all_github`` result. Pass it whenever
     snapshotting more than one member: cross-person metrics (fixes_others,
@@ -242,22 +244,14 @@ def take_snapshot(
     raw_score = sum(metrics[k] * _WEIGHTS[k] for k in _WEIGHTS)
     score = min(raw_score, _MAX_SCORE)
 
-    # Store in DB (upsert — re-runs on same day replace previous snapshot)
-    existing = conn.execute(
-        "SELECT id FROM performance_snapshots WHERE member_id = ? AND date = ? AND source = ?",
-        (member_id, date_str, "sync"),
-    ).fetchone()
-    if existing:
-        conn.execute(
-            "UPDATE performance_snapshots SET metrics = ?, score = ? WHERE id = ?",
-            (json.dumps(metrics), score, existing["id"]),
-        )
-    else:
-        conn.execute(
-            """INSERT INTO performance_snapshots (member_id, date, source, metrics, score)
-               VALUES (?, ?, ?, ?, ?)""",
-            (member_id, date_str, "sync", json.dumps(metrics), score),
-        )
+    # Store in DB. A stored row is never rewritten: this only ever adds a row.
+    # The sync commands no longer come through here (they store windowed rows
+    # via ascend.integrations.window_snapshot, which never double-counts).
+    conn.execute(
+        """INSERT INTO performance_snapshots (member_id, date, source, metrics, score)
+           VALUES (?, ?, ?, ?, ?)""",
+        (member_id, date_str, "sync", json.dumps(metrics), score),
+    )
     conn.commit()
 
     return {

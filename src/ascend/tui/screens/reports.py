@@ -45,9 +45,10 @@ class ReportsPanel(Vertical):
 
         conn = get_connection(DB_PATH)
         try:
-            now = datetime.now()
-            to_date = now.strftime("%Y-%m-%d")
-            from_date = (now - timedelta(days=30)).strftime("%Y-%m-%d")
+            # Today by the one clock, in the zone snapshot rows are dated in.
+            from ascend.worktime import days_ago
+            to_date = days_ago(0)
+            from_date = days_ago(30)
 
             self._build_dashboard_report(conn, from_date, to_date)
             self._build_team_report(conn, from_date, to_date)
@@ -112,19 +113,17 @@ class ReportsPanel(Vertical):
         parts.append("| Member | Commits | PRs Merged | Issues | Avg Activity |")
         parts.append("|--------|---------|------------|--------|-----------|")
 
+        from ascend.snapshot_days import member_days
         for m in members:
-            snapshots = conn.execute(
-                """SELECT metrics, score FROM performance_snapshots
-                   WHERE member_id = ? AND date >= ? AND date <= ?""",
-                (m["id"], from_date, to_date),
-            ).fetchall()
+            # One entry per calendar day, however many rows sync stored for it.
+            snapshots = member_days(conn, m["id"], from_date, to_date)
 
             commits = 0
             prs_merged = 0
             issues = 0
             scores = []
             for s in snapshots:
-                met = json.loads(s["metrics"]) if s["metrics"] else {}
+                met = s["metrics"]
                 commits += met.get("commits_count", 0)
                 prs_merged += met.get("prs_merged", 0)
                 issues += met.get("issues_completed", 0)
@@ -153,20 +152,17 @@ class ReportsPanel(Vertical):
         parts.append("| Member | GitHub | Commits | PRs Opened | PRs Merged |")
         parts.append("|--------|--------|---------|------------|------------|")
 
+        from ascend.snapshot_days import member_days
         for m in members:
-            snapshots = conn.execute(
-                """SELECT metrics FROM performance_snapshots
-                   WHERE member_id = ? AND date >= ? AND date <= ?""",
-                (m["id"], from_date, to_date),
-            ).fetchall()
+            snapshots = member_days(conn, m["id"], from_date, to_date)
 
             commits = 0
             prs_opened = 0
             prs_merged = 0
             for s in snapshots:
-                met = json.loads(s["metrics"]) if s["metrics"] else {}
+                met = s["metrics"]
                 commits += met.get("commits_count", 0)
-                prs_opened += met.get("prs_opened", 0)
+                prs_opened += met.get("prs_opened") or 0
                 prs_merged += met.get("prs_merged", 0)
 
             parts.append(
@@ -178,12 +174,8 @@ class ReportsPanel(Vertical):
     def _build_progress_report(self, conn, from_date: str, to_date: str) -> None:
         daily: dict[str, dict] = defaultdict(lambda: {"total": 0.0, "count": 0})
 
-        rows = conn.execute(
-            """SELECT date, score FROM performance_snapshots
-               WHERE date >= ? AND date <= ?
-               ORDER BY date""",
-            (from_date, to_date),
-        ).fetchall()
+        from ascend.snapshot_days import all_days
+        rows = all_days(conn, from_date, to_date)  # one entry per member per day
 
         for r in rows:
             d = daily[r["date"]]

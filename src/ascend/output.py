@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from typing import Any
+from typing import Any, NoReturn
 
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
@@ -56,6 +56,16 @@ def print_status(message: str) -> None:
         sys.stderr.write(f"{_DIM}{message}{_RESET}\n")
     else:
         sys.stderr.write(f"{message}\n")
+
+
+def exit_with_error(message: str, *, code: int = 2) -> NoReturn:
+    """End the command with a one-line error on stderr and a non-zero exit.
+
+    The one place a usage or configuration error becomes a message: a bad
+    --since/--hours, or a configured time zone that does not exist.
+    """
+    sys.stderr.write(f"ascend: error: {message}\n")
+    raise SystemExit(code)
 
 
 def copy_to_clipboard(text: str) -> bool:

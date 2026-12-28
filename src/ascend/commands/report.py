@@ -34,7 +34,11 @@ def _resolve_member(identifier: str, conn: sqlite3.Connection) -> Optional[dict]
 
 
 def _date_range(args: argparse.Namespace) -> tuple[str, str]:
-    """Get date range from args, defaulting to last 30 days."""
+    """Get date range from args, defaulting to last 30 days.
+
+    An explicit --from/--to is used as given. An implicit range ends today by
+    the one clock, in the workspace time zone (the zone rows are dated in).
+    """
     days = getattr(args, "days", None) or 30
     to_date = getattr(args, "to_date", None)
     from_date = getattr(args, "from_date", None)
@@ -49,7 +53,8 @@ def _date_range(args: argparse.Namespace) -> tuple[str, str]:
         except ValueError:
             from_date = None
     if not to_date:
-        to_date = datetime.now().strftime("%Y-%m-%d")
+        from ascend.worktime import days_ago
+        to_date = days_ago(0)
     if not from_date:
         from_dt = datetime.strptime(to_date, "%Y-%m-%d") - timedelta(days=int(days))
         from_date = from_dt.strftime("%Y-%m-%d")
@@ -57,18 +62,22 @@ def _date_range(args: argparse.Namespace) -> tuple[str, str]:
 
 
 def _get_snapshots(conn: sqlite3.Connection, member_id: int, from_date: str, to_date: str) -> list[dict]:
+    """A member's snapshots in a date range, one entry per calendar day.
+
+    Sync may store several rows for one day; they are merged so a day reads
+    the same however many runs stored it (ascend.snapshot_days).
+    """
+    from ascend.snapshot_days import merge_days
     rows = conn.execute(
-        """SELECT date, source, metrics, score FROM performance_snapshots
+        """SELECT id, date, source, metrics, score FROM performance_snapshots
            WHERE member_id = ? AND date >= ? AND date <= ?
-           ORDER BY date""",
+           ORDER BY date, id""",
         (member_id, from_date, to_date),
     ).fetchall()
-    result = []
-    for r in rows:
-        d = dict(r)
-        d["metrics"] = json.loads(d["metrics"]) if d["metrics"] else {}
-        result.append(d)
-    return result
+    return [
+        {"date": d["date"], "source": d["source"], "metrics": d["metrics"], "score": d["score"]}
+        for d in merge_days(dict(r) for r in rows)
+    ]
 
 
 def _get_meetings(conn: sqlite3.Connection, member_id: int, from_date: str, to_date: str) -> list[dict]:
@@ -105,7 +114,8 @@ def _aggregate_metrics(snapshots: list[dict]) -> dict[str, int]:
 
     Event-based metrics (commits, merged PRs, completed issues) are summed.
     Point-in-time metrics (open PRs, in-progress issues) use max to avoid
-    double-counting items that persist across multiple daily snapshots.
+    double-counting items that persist across multiple daily snapshots; a
+    snapshot that does not carry the reading is skipped, never read as zero.
     """
     # Metrics that represent cumulative events — sum them
     _SUM_KEYS = {"commits_count", "prs_merged", "issues_completed", "reviews_given", "coauthored_commits"}
@@ -126,7 +136,8 @@ def _aggregate_metrics(snapshots: list[dict]) -> dict[str, int]:
         for k in _SUM_KEYS:
             totals[k] += m.get(k, 0)
         for k in _MAX_KEYS:
-            totals[k] = max(totals[k], m.get(k, 0))
+            if m.get(k) is not None:
+                totals[k] = max(totals[k], m[k])
     return totals
 
 
@@ -134,7 +145,8 @@ def _compute_velocity(snapshots: list[dict], window_days: int = 28) -> float:
     """Compute weekly velocity from snapshot scores."""
     if not snapshots:
         return 0.0
-    cutoff = (datetime.now() - timedelta(days=window_days)).strftime("%Y-%m-%d")
+    from ascend.worktime import days_ago
+    cutoff = days_ago(window_days)
     recent = [s for s in snapshots if s["date"] >= cutoff]
     if not recent:
         return 0.0
@@ -145,8 +157,9 @@ def _compute_velocity(snapshots: list[dict], window_days: int = 28) -> float:
 
 def _compute_momentum(snapshots: list[dict]) -> float:
     """4-week vs prior 4-week score change."""
-    cutoff_recent = (datetime.now() - timedelta(days=28)).strftime("%Y-%m-%d")
-    cutoff_prior = (datetime.now() - timedelta(days=56)).strftime("%Y-%m-%d")
+    from ascend.worktime import days_ago
+    cutoff_recent = days_ago(28)
+    cutoff_prior = days_ago(56)
     recent = [s for s in snapshots if s["date"] >= cutoff_recent]
     prior = [s for s in snapshots if cutoff_prior <= s["date"] < cutoff_recent]
     recent_total = sum(s.get("score", 0) or 0 for s in recent)
@@ -162,7 +175,8 @@ def _member_status(snapshots: list[dict], flags: list[str]) -> str:
         return "PTO"
     if not snapshots:
         return "No Data"
-    recent = [s for s in snapshots if s["date"] >= (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")]
+    from ascend.worktime import days_ago
+    recent = [s for s in snapshots if s["date"] >= days_ago(7)]
     if not recent:
         return "Quiet"
     avg_score = sum(s.get("score", 0) for s in recent) / len(recent)
@@ -215,8 +229,12 @@ def _performance_availability(snapshots: list[dict]) -> dict[str, dict[str, int]
             state = marker.get(source) if isinstance(marker, dict) else None
             if state not in _AVAILABILITY_STATES:
                 state = "unknown"
+            # A point-in-time reading may be absent (only the slice that ends
+            # at a run carries it); when present it must be a count like the rest.
             if state == "observed" and not all(
-                type(metrics.get(key)) is int and metrics[key] >= 0 for key in keys
+                (metrics.get(key) is None and key in ("prs_opened", "issues_in_progress"))
+                or (type(metrics.get(key)) is int and metrics[key] >= 0)
+                for key in keys
             ):
                 state = "unknown"
             coverage[source][state] += 1
@@ -234,9 +252,16 @@ def _performance_activity(snapshots: list[dict], flags: list[str]) -> dict[str, 
         if complete[source]:
             # Preserve the existing sums for event counters and maxima for
             # point-in-time counters, without reading an unavailable source.
+            # A reading is taken only from the days that carry it.
             for key in keys:
-                values = [snapshot["metrics"][key] for snapshot in snapshots]
-                metrics[key] = max(values) if key in ("prs_opened", "issues_in_progress") else sum(values)
+                if key in ("prs_opened", "issues_in_progress"):
+                    values = [
+                        snapshot["metrics"][key] for snapshot in snapshots
+                        if snapshot["metrics"].get(key) is not None
+                    ]
+                    metrics[key] = max(values) if values else None
+                else:
+                    metrics[key] = sum(snapshot["metrics"][key] for snapshot in snapshots)
         else:
             metrics.update(dict.fromkeys(keys))
     scored = all(complete.values()) and all(
@@ -614,21 +639,22 @@ def cmd_report_dashboard(args: argparse.Namespace) -> None:
     ).fetchone()[0]
     total_teams = conn.execute("SELECT COUNT(*) FROM teams").fetchone()[0]
 
-    snapshot_rows = conn.execute(
-        """SELECT m.name, ps.metrics, ps.score
+    from ascend.snapshot_days import merge_days
+    snapshot_rows = merge_days(dict(r) for r in conn.execute(
+        """SELECT ps.id, ps.member_id, ps.date, m.name, ps.metrics, ps.score
            FROM performance_snapshots ps
            JOIN members m ON m.id = ps.member_id
            WHERE ps.date >= ? AND ps.date <= ?
-           ORDER BY ps.date""",
+           ORDER BY ps.date, ps.id""",
         (from_date, to_date),
-    ).fetchall()
+    ).fetchall())
 
     member_scores: dict[str, list[float]] = defaultdict(list)
     total_commits = 0
     total_prs = 0
     total_issues = 0
     for row in snapshot_rows:
-        metrics = json.loads(row["metrics"]) if row["metrics"] else {}
+        metrics = row["metrics"]
         member_scores[row["name"]].append(row["score"] or 0)
         total_commits += metrics.get("commits_count", 0)
         total_prs += metrics.get("prs_merged", 0)
