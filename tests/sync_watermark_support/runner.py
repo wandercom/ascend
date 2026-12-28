@@ -25,7 +25,12 @@ def graphql(api_key: str, query: str, variables: dict | None = None,
     record("linear", variables)
     if os.getenv("OUTAGE") == "linear":
         return None
-    return {"issues": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+    fixture = Path.home() / "issues.json"
+    issues = json.loads(fixture.read_text()) if fixture.exists() else []
+    if variables and "after" in variables:
+        start = datetime.fromisoformat(variables["after"])
+        issues = [i for i in issues if datetime.fromisoformat(i["updatedAt"]) >= start]
+    return {"issues": {"nodes": issues, "pageInfo": {"hasNextPage": False, "endCursor": None}}}
 
 
 def api(token: str, method: str, params: dict | None = None, **options: int) -> dict | None:

@@ -19,7 +19,7 @@ class Workspace:
     def __init__(self, home: Path, configured: bool = False):
         self.home = home
         self.db = home / ".ascend" / "ascend.db"
-        self.db.parent.mkdir()
+        self.db.parent.mkdir(parents=True)
         self.pulls = []
         self.now = START
         self.repo = home / "repos" / "orbit"
