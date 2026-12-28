@@ -7,11 +7,12 @@ import sys
 import time
 from pathlib import Path
 
+
 def gated_read(action: dict, name: str, git: str, args: list[str], home: Path) -> int:
     events = home / "events"
     with events.open("a") as stream:
         print("+", name, file=stream, flush=True)
-        deadline = time.monotonic() + 4
+        deadline = time.monotonic() + 10
         while True:
             lines = events.read_text().splitlines()
             started = {line[2:] for line in lines if line.startswith("+ ")}
@@ -30,6 +31,13 @@ def gated_read(action: dict, name: str, git: str, args: list[str], home: Path) -
 args = sys.argv[1:]
 git = os.environ["REAL_GIT"]
 home = Path.home()
+if len(args) >= 3 and args[0] == "-C" and "fetch" in args[2:] and "--all" not in args:
+    batch = os.getenv("BATCH_FAULT")
+    if batch == "error":
+        sys.exit("batch unavailable")
+    if batch:
+        time.sleep(float(batch))  # Inject time spent fetching missing blobs.
+
 if len(args) >= 3 and args[0] == "-C" and args[2] == "log":
     name = Path(args[1]).name
     action = json.loads(os.getenv("HISTORY_ACTIONS", "{}")).get(name)

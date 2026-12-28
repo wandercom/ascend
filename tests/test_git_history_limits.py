@@ -108,7 +108,7 @@ def test_nonzero(tmp_path: Path) -> None:
 def test_mixed_errors(tmp_path: Path) -> None:
     """#4 A timeout must not hide a harder failure or flood the summary with errors."""
     ws = History(tmp_path, git_log_timeout_seconds=2)
-    names = ["amber", "birch", "cedar", "dune", "elm", "frost"]
+    names = ["amber", "birch", "cedar", "reed", "spruce", "willow"]
     for name in names:
         ws.select(name)
         ws.commit(START - HOUR)
@@ -117,10 +117,8 @@ def test_mixed_errors(tmp_path: Path) -> None:
     assert info["status"] == "failed"
     *entries, rest = info["reason"].split("; ")
     assert rest == "and 2 more"
-    allowed = {f"{n}: git log failed: bad {n}" for n in names}
-    allowed.add("orbit: git log timed out after 2 seconds")
-    assert len(entries) == len(set(entries)) == 5
-    assert set(entries) <= allowed
+    # Addendum B: even "orbit", before "reed" alphabetically, follows all failures.
+    assert entries == [f"{n}: git log failed: bad {n}" for n in names[:5]]
     ws.run("config", "set", "git_workers", "1")
     serial = json.loads(ws.invoke("sync-github", "--json").stdout)["source"]
     assert serial["reason"] == info["reason"]
