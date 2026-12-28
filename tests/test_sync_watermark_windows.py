@@ -1,5 +1,6 @@
 """Normative histories from the sync windows, stored rows and reports contracts."""
 import json
+from datetime import timedelta
 from pathlib import Path
 
 from .sync_watermark_support import DAY, HOUR, START, Workspace, source, utc
@@ -36,7 +37,8 @@ def test_backfill(tmp_path: Path) -> None:
 
 def test_double_run(tmp_path: Path) -> None:
     """#4 A second run must neither rewrite history nor count its boundary twice."""
-    ws = Workspace(tmp_path)
+    ws = Workspace(tmp_path, configured=True)
+    ws.commit(START - HOUR)
     ws.pull(START - HOUR)
     ws.pull(START)
     ws.run("sync")
@@ -48,6 +50,25 @@ def test_double_run(tmp_path: Path) -> None:
     assert ws.rows()[:len(original)] == original
     assert spans(ws) == [(START - 12 * HOUR, START, "2026-12-04", 1),
                          (START, ws.now, "2026-12-04", 1)]
+
+    # The overlap run has now consumed the merge exactly at START. The next
+    # five minutes have no events, whether or not sync appends an idle row.
+    totals = """SELECT date, sum(json_extract(metrics,'$.prs_merged')),
+                       sum(json_extract(metrics,'$.commits_count'))
+                FROM performance_snapshots GROUP BY date ORDER BY date"""
+    day = ("report-performance", "--from", "2026-12-04", "--to", "2026-12-04")
+    expected = [("2026-12-04", 2, 1)]
+    assert ws.sql(totals) == expected
+    before = ws.data(*day)
+    assert before["avg_score"] > 0
+    assert before["metrics"]["prs_merged"] == 2
+    assert before["metrics"]["commits_count"] == 1
+    ws.now += timedelta(minutes=5)
+    ws.run("sync")
+    assert ws.sql(totals) == expected
+    after = ws.data(*day)
+    assert after["avg_score"] == before["avg_score"]
+    assert after["metrics"] == before["metrics"]
 
 
 def test_gap_and_member(tmp_path: Path) -> None:
