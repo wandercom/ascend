@@ -28,7 +28,10 @@ def workspace_zone(config: Any = None) -> Optional[tzinfo]:
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
-        raise TimeError(f"unknown time zone in config: {name!r}") from exc
+        raise TimeError(
+            f"configured time zone {name!r} is not a known IANA zone; fix it with "
+            "`ascend config set timezone NAME`"
+        ) from exc
 
 
 def to_local(moment: datetime, zone: Optional[tzinfo]) -> datetime:

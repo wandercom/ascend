@@ -492,7 +492,21 @@ def _rewrite_args(argv: list[str]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """CLI entry point."""
+    """CLI entry point.
+
+    A time the user gave, or the configured time zone, that cannot be used
+    ends any command with a one-line error and exit code 2.
+    """
+    from ascend.output import exit_with_error
+    from ascend.worktime import TimeError
+    try:
+        _dispatch(argv)
+    except TimeError as exc:
+        exit_with_error(str(exc))
+
+
+def _dispatch(argv: list[str] | None = None) -> None:
+    """Parse the command line and run the command."""
     parser = _build_parser()
 
     raw_args = argv if argv is not None else sys.argv[1:]

@@ -71,6 +71,14 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     api_key = os.environ.get(cfg.anthropic_api_key_env, "")
     checks.append(("Anthropic API key", "set" if api_key else "not set", cfg.anthropic_api_key_env))
 
+    # Time zone that snapshot days are cut in. A bad value must not stop doctor.
+    from ascend.worktime import TimeError, workspace_zone
+    try:
+        workspace_zone(cfg)
+        checks.append(("Time zone", "ok", cfg.timezone or "this machine's local zone"))
+    except TimeError as exc:
+        checks.append(("Time zone", "invalid", str(exc)))
+
     # History dir
     history_ok = HISTORY_DIR.exists()
     checks.append(("History directory", "ok" if history_ok else "missing", str(HISTORY_DIR)))

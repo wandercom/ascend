@@ -17,7 +17,7 @@ from ascend.audit import log_operation
 from ascend.commands import sync_sources as sources
 from ascend.config import DB_PATH, load_config
 from ascend.db import get_connection
-from ascend.output import render_output
+from ascend.output import exit_with_error, render_output
 from ascend.sync_windows import SOURCES, Window
 from ascend.worktime import TimeError, day_start, local_date
 
@@ -52,8 +52,7 @@ def _begin(args: argparse.Namespace) -> sources.SyncRun:
         )
     except TimeError as exc:
         conn.close()
-        sys.stderr.write(f"ascend: error: {exc}\n")
-        raise SystemExit(2) from exc
+        exit_with_error(str(exc))
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
