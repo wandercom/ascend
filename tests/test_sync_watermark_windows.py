@@ -91,7 +91,7 @@ def test_legacy_database(tmp_path: Path) -> None:
     # v3 at b3938bd. No later tables (including empty ones) may assist migration.
     pinned = {
         "schema_version", "teams", "members", "member_flags", "team_members",
-        "meetings", "meeting_items", "goals", "performance_snapshots",
+        "meetings", "meetings_fts", "meeting_items", "goals", "performance_snapshots",
         "coaching_entries", "schedules", "flags", "investigations", "consequential_actions",
     }
     # Virtual tables manage their own shadow tables.
