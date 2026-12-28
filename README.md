@@ -163,6 +163,13 @@ ascend doctor                                # each source's watermark; warns wh
   Set them in `~/.ascend/config.yaml` or with `ascend config set KEY VALUE`. Each must be a
   whole number of 1 or more; any other value ends the command with a one-line error before
   anything is read or stored.
+
+  The limit matters most for a *partial clone*: a repository cloned without its file
+  contents (`git clone --filter=blob:none`), where git downloads contents only when a
+  command needs them. Counting lines needs them, so the first read of a window downloads
+  what it needs, in batches, before it reads; the limit covers the download and the read
+  together. What was downloaded is kept in the repository, so later reads of the same
+  window are local and fast. A repository that is not a partial clone is read as it is.
 - **A history read that hits the limit** is stopped, along with anything `git` started,
   and is not tried again in that run. `github` is `incomplete` and names the repository
   and the limit:
@@ -176,9 +183,8 @@ ascend doctor                                # each source's watermark; warns wh
   window; Linear and Slack are not held back. What to do:
 
   1. Run `ascend sync` again. It is safe to repeat: it covers the same window and stores it
-     once. In a repository cloned without file contents (a partial clone), `git` downloads
-     what the read needs as it goes, and what it downloaded before the limit is kept, so
-     each run gets further.
+     once. In a partial clone the batches downloaded before the limit are kept, so each
+     run gets further.
   2. If the same repository keeps timing out, raise the limit, for example
      `ascend config set git_log_timeout_seconds 900`.
 - **A history read that fails** (`git log` exits with an error) makes `github` `failed`.

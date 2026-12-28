@@ -4,7 +4,12 @@ This is the one place that runs a long git read. It differs from the short
 command runner in three ways: the read is tried once, a read that hits its
 limit is told apart by the limit itself (never by words in git's output), and
 the whole process group is stopped when the limit is hit, so a helper that git
-started cannot keep the run waiting.
+started cannot keep the run waiting. In a partial clone the contents the read
+needs are fetched first (``git_prefetch``), inside the same limit.
+
+Each git runs in its own session, which is what lets it and its helpers be
+stopped together. The cost is deliberate: a sync that is itself killed from
+outside (not interrupted from the keyboard) leaves its reads to finish alone.
 
 Repositories are read at the same time by worker threads. A worker only runs
 the command and parses its own output; ``read_histories`` hands the results
@@ -26,7 +31,7 @@ from typing import Any, Iterator, Optional
 
 from pydantic import BaseModel
 
-from ascend.integrations import github
+from ascend.integrations import git_prefetch, github
 
 LOG_FORMAT = "%x1e%H%x1f%an%x1f%ae%x1f%s%x1f%aI%x1f%at%x1f%b"
 _MAX_DETAIL = 160
@@ -52,14 +57,15 @@ class _Running:
         self._live: set[subprocess.Popen[str]] = set()
         self._stopped = False
 
-    def start(self, cmd: list[str]) -> Optional[subprocess.Popen[str]]:
+    def start(self, cmd: list[str], feed: bool) -> Optional[subprocess.Popen[str]]:
         """Start ``cmd`` in its own process group, or None once stopped."""
         with self._lock:
             if self._stopped:
                 return None
             proc = subprocess.Popen(
-                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, start_new_session=True,
+                cmd, stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                start_new_session=True,
             )
             self._live.add(proc)
             return proc
@@ -124,7 +130,7 @@ def _stop_groups(procs: list[subprocess.Popen[str]]) -> None:
 def _abandon(proc: subprocess.Popen[str]) -> None:
     """Give up on a read: stop its process group and stop listening to it."""
     _stop_groups([proc])
-    for pipe in (proc.stdout, proc.stderr):
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
         if pipe is not None:
             pipe.close()  # a helper outside the group cannot hold the run here
     try:
@@ -141,29 +147,47 @@ def _first_line(stderr: str) -> str:
     return ""
 
 
+def _run(
+    running: _Running, cmd: list[str], deadline: float, text_in: Optional[str] = None,
+) -> tuple[str, str, int]:
+    """Run ``cmd`` once, to its end. Raises TimeoutError when ``deadline``
+    passes first, after stopping the command and everything it started."""
+    proc = running.start(cmd, text_in is not None)
+    if proc is None:
+        raise TimeoutError("run stopped")
+    try:
+        stdout, stderr = proc.communicate(text_in, timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        _abandon(proc)
+        raise TimeoutError("time limit hit") from None
+    finally:
+        running.done(proc)
+    return stdout, stderr, proc.returncode
+
+
 def read_history(
     repo: Path, since_text: str, limit: int, running: Optional[_Running] = None,
 ) -> HistoryRead:
     """Read ``repo``'s commits since ``since_text``, giving up after ``limit`` seconds."""
-    running = running or _Running()
-    proc = running.start([
-        "git", "-C", str(repo), "log", "--all", "--no-merges", "--numstat",
-        f"--since={since_text}", f"--format={LOG_FORMAT}",
-    ])
-    if proc is None:
-        return HistoryRead(repo=repo.name, status="failed", reason=f"{repo.name}: run stopped")
+    live = running or _Running()
+    deadline = time.monotonic() + limit
+
+    def git(args: list[str], text_in: Optional[str] = None) -> tuple[str, str, int]:
+        return _run(live, ["git", "-C", str(repo), *args], deadline, text_in)
+
     try:
-        stdout, stderr = proc.communicate(timeout=limit)
-    except subprocess.TimeoutExpired:
-        _abandon(proc)
+        git_prefetch.prefetch(repo, since_text, git)
+        stdout, stderr, returncode = git([
+            "log", "--all", "--no-merges", "--numstat",
+            f"--since={since_text}", f"--format={LOG_FORMAT}",
+        ])
+    except TimeoutError:
         return HistoryRead(
             repo=repo.name, status="incomplete",
             reason=f"{repo.name}: git log timed out after {limit} seconds",
         )
-    finally:
-        running.done(proc)
-    if proc.returncode != 0:
-        detail = _first_line(stderr) or f"exit status {proc.returncode}"
+    if returncode != 0:
+        detail = _first_line(stderr) or f"exit status {returncode}"
         return HistoryRead(
             repo=repo.name, status="failed", reason=f"{repo.name}: git log failed: {detail}",
         )

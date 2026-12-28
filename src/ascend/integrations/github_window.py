@@ -20,7 +20,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel
 
-from ascend.config import _DEFAULTS
+from ascend.config import GIT_LOG_TIMEOUT_SECONDS, GIT_WORKERS
 from ascend.integrations import git_history, github
 from ascend.integrations.github_prs import read_pull_requests
 from ascend.sync_windows import Window
@@ -57,8 +57,7 @@ def _instant(epoch: int) -> Optional[datetime]:
 def read_github(
     members: list[dict[str, Any]], repos_dir: str, github_org: str,
     window: Window, run_start: datetime, *,
-    log_timeout: int = _DEFAULTS["git_log_timeout_seconds"],
-    workers: int = _DEFAULTS["git_workers"],
+    log_timeout: int = GIT_LOG_TIMEOUT_SECONDS, workers: int = GIT_WORKERS,
 ) -> GithubRead:
     """Read commits and pull requests for ``window`` across every repository.
 

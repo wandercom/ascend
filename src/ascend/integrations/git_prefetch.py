@@ -1,0 +1,87 @@
+"""Fetch what a partial clone's history read needs before the read starts.
+
+In a clone made without file contents (``--filter=blob:none``) the history
+read has to download the contents each commit's line counts need, and git
+asks for them one commit at a time. Here the same contents are asked for up
+front, a few thousand files per request, so the read that follows finds them
+already there. The read itself is not changed.
+
+This is best effort: when the repository is not a partial clone, or any step
+fails, nothing is reported and the read runs exactly as it would have. Only
+running out of time is passed on, because the time limit is shared with the
+read.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Callable, Optional
+
+# run(arguments after ``git -C <repository>``, text for stdin) -> stdout, stderr, exit code
+Run = Callable[[list[str], Optional[str]], tuple[str, str, int]]
+
+# Files asked for in one request. A request cut off by the time limit keeps
+# nothing, so a very large backlog is split and each finished part stays.
+_BATCH = 2000
+_PROMISOR = re.compile(r"^remote\.(.+)\.promisor true$", re.MULTILINE)
+_SUBMODULE = "160000"
+
+
+def is_partial(repo: Path) -> bool:
+    """Whether ``repo`` holds packs from a remote that left objects out."""
+    return any((repo / ".git" / "objects" / "pack").glob("*.promisor"))
+
+
+def changed_blobs(raw_log: str) -> list[str]:
+    """The file-content ids named by ``git log --raw --no-renames --no-abbrev``."""
+    wanted: dict[str, None] = {}
+    for line in raw_log.splitlines():
+        fields = line[1:].split("\t")[0].split() if line.startswith(":") else []
+        if len(fields) < 5 or fields[2] == fields[3]:
+            continue  # not a change line, or the contents did not change
+        for mode, oid in ((fields[0], fields[2]), (fields[1], fields[3])):
+            if mode != _SUBMODULE and oid.strip("0"):
+                wanted[oid] = None
+    return list(wanted)
+
+
+def prefetch(repo: Path, since_text: str, run: Run) -> None:
+    """Download the contents the history read since ``since_text`` will need."""
+    try:
+        if is_partial(repo):
+            _prefetch(since_text, run)
+    except TimeoutError:
+        raise
+    except (OSError, ValueError):
+        return
+
+
+def _prefetch(since_text: str, run: Run) -> None:
+    out, _, rc = run(["config", "--get-regexp", r"^remote\..*\.promisor$"], None)
+    remote = _PROMISOR.search(out) if rc == 0 else None
+    if remote is None:
+        return
+    # With rename detection off this needs no file contents, only the trees.
+    out, _, rc = run([
+        "log", "--all", "--no-merges", f"--since={since_text}",
+        "--raw", "--no-renames", "--no-abbrev", "--format=",
+    ], None)
+    wanted = changed_blobs(out) if rc == 0 else []
+    if not wanted:
+        return
+    out, _, rc = run(
+        ["--no-lazy-fetch", "cat-file", "--batch-check=%(objectname)"],
+        "\n".join(wanted) + "\n",
+    )
+    if rc != 0:
+        return  # a git too old to look without downloading
+    missing = [line.split()[0] for line in out.splitlines() if line.endswith(" missing")]
+    for start in range(0, len(missing), _BATCH):
+        _, _, rc = run([
+            "-c", "fetch.negotiationAlgorithm=noop", "fetch", remote.group(1),
+            "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no",
+            "--filter=blob:none", "--stdin",
+        ], "\n".join(missing[start:start + _BATCH]) + "\n")
+        if rc != 0:
+            return

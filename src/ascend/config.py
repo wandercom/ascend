@@ -19,6 +19,11 @@ HISTORY_DIR = ASCEND_HOME / "history"
 TRANSCRIPTS_DIR = ASCEND_HOME / "transcripts"
 SCHEDULES_DIR = ASCEND_HOME / "schedules"
 
+# Reading repositories: the time limit, in seconds, for one repository's
+# history read, and how many repositories are read at the same time.
+GIT_LOG_TIMEOUT_SECONDS = 300
+GIT_WORKERS = 8
+
 _DEFAULTS = {
     "repos_dir": str(Path.home() / "ascend-data" / "repos"),
     "reports_dir": str(Path.home() / "ascend-data" / "reports"),
@@ -29,8 +34,8 @@ _DEFAULTS = {
     "linear_team_id": "",
     "slack_channels": [],
     "github_org": "",
-    "git_log_timeout_seconds": 300,
-    "git_workers": 8,
+    "git_log_timeout_seconds": GIT_LOG_TIMEOUT_SECONDS,
+    "git_workers": GIT_WORKERS,
 }
 # Settings that must be a whole number of at least 1.
 _WHOLE_FROM_ONE = ("git_log_timeout_seconds", "git_workers")
