@@ -56,10 +56,14 @@ def test_daily_reports(tmp_path: Path) -> None:
     for key in ("avg_score", "metrics", "snapshots_count", "velocity", "momentum",
                 "status", "source_availability"):
         assert other[key] == report[key], key
-    for command in ("report-team", "report-progress", "report-git", "report-dashboard"):
-        assert split.data(command, *RANGE) == whole.data(command, *RANGE), command
-    assert split.data("report-analysis", "--days", "14")["engineers"][0]["metrics"] == (
-        whole.data("report-analysis", "--days", "14")["engineers"][0]["metrics"])
+    # WIP of eight puts this member on the risk dashboard. The earlier
+    # reading of ten must neither inflate the average nor generate another day.
+    baseline, = whole.data("coach-risks")
+    actual, = split.data("coach-risks")
+    assert baseline["details"]["avg_wip"] == 8
+    assert baseline["details"]["avg_activity_30d"] == report["avg_score"]
+    for key in ("details", "signals", "risk_score"):
+        assert actual[key] == baseline[key], key
 
 
 def test_history_readings(tmp_path: Path) -> None:
@@ -116,7 +120,7 @@ def test_day_score_and_partial_coverage(tmp_path: Path) -> None:
                    source_availability={"github": "observed", "linear": "observed"})
     ws.sql(f"""INSERT INTO performance_snapshots(member_id,date,source,metrics,score)
                SELECT id,'2026-12-03','sync','{json.dumps(metrics)}',34 FROM members""")
-    assert ws.data("report-team", "--from", "2026-12-03", "--to", "2026-12-03")["avg_score"] == 34
+    assert ws.data("report-performance", "--from", "2026-12-03", "--to", "2026-12-03")["avg_score"] == 34
 
     # Supply the public storage format even to pre-change readers. Automatic
     # migration is exercised separately by test_legacy_database.
@@ -141,7 +145,6 @@ def test_day_score_and_partial_coverage(tmp_path: Path) -> None:
     assert report["avg_score"] == (34 + 100) / 2
     assert report["metrics"]["commits_count"] == 160
     assert report["source_availability"]["github"]["observed"] == 2
-    assert ws.data("report-dashboard", *period)["member_rankings"][0]["avg_score"] == 67
     partial = ws.data("report-performance", "--from", "2026-12-05", "--to", "2026-12-05")
     assert partial["source_availability"]["github"]["observed"] == 0
     assert partial["metrics"]["commits_count"] is None

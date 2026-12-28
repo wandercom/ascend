@@ -88,7 +88,19 @@ def test_gap_and_member(tmp_path: Path) -> None:
 def test_legacy_database(tmp_path: Path) -> None:
     """#4 First use must migrate v3 without rewriting even the original JSON bytes."""
     ws = Workspace(tmp_path)
-    # Restore the pinned v3 snapshot schema in an initialized roster.
+    # v3 at b3938bd. No later tables (including empty ones) may assist migration.
+    pinned = {
+        "schema_version", "teams", "members", "member_flags", "team_members",
+        "meetings", "meeting_items", "goals", "performance_snapshots",
+        "coaching_entries", "schedules", "flags", "investigations", "consequential_actions",
+    }
+    # Virtual tables manage their own shadow tables.
+    tables = ws.sql("""SELECT name FROM pragma_table_list
+                       WHERE schema='main' AND type IN ('table','virtual')""")
+    for name, in tables:
+        if name not in pinned and not name.startswith("sqlite_"):
+            quoted = name.replace('"', '""')
+            ws.sql(f'DROP TABLE "{quoted}"')
     ws.sql("DROP TABLE performance_snapshots")
     ws.sql("""CREATE TABLE performance_snapshots (
         id INTEGER PRIMARY KEY AUTOINCREMENT, member_id INTEGER NOT NULL REFERENCES members(id),
@@ -107,7 +119,13 @@ def test_legacy_database(tmp_path: Path) -> None:
         assert columns[key] == ("TEXT", 0)
     assert ws.sql("""SELECT id,member_id,date,source,metrics,score,created_at,window_start,window_end
                      FROM performance_snapshots WHERE id=42""") == [original + (None, None)]
-    assert ws.sql("SELECT json_extract(metrics,'$.prs_merged') FROM performance_snapshots WHERE id!=42") == [(1,)]
+    (start, end, merged), = ws.sql("""
+        SELECT window_start, window_end, json_extract(metrics,'$.prs_merged')
+        FROM performance_snapshots WHERE id != 42""")
+    assert (utc(start), utc(end), merged) == (START - 12 * HOUR, START, 1)
+    saved = ws.data("doctor")["watermarks"]
+    for name in ("github", "snapshots"):
+        assert utc(saved[name]["watermark"]) == START
 
 
 def test_fortnight(tmp_path: Path) -> None:

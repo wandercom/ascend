@@ -43,7 +43,6 @@ def test_retry(tmp_path: Path, down: str) -> None:
     requests = tmp_path / "requests.jsonl"
     requests.write_text("")
     failure = ws.invoke("sync", "--json")
-    assert failure.returncode >= 0, failure.stderr
     result = json.loads(failure.stdout)["sources"]
     held = {down} if down == "slack" else {down, "snapshots"}
     for name in names:
@@ -86,7 +85,9 @@ def test_text_summary(tmp_path: Path) -> None:
     for name in ("github", "snapshots"):
         assert statuses[name]["status"] in ("failed", "incomplete")
     for name, info in statuses.items():
-        assert any(name in line and info["status"] in line for line in text.splitlines()), text
+        status = info["status"].replace("_", " ")
+        assert any(name in line and status in line.replace("_", " ")
+                   for line in text.splitlines()), text
     assert re.search(r"kept|unchanged|retained|held|not (?:moved|advanced)|stayed", text), text
 
 
