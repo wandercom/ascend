@@ -137,6 +137,8 @@ def github_read(run: SyncRun, window: Window) -> GithubRead:
         return read_github(
             [m for m in run.roster if m.get("github")],
             str(run.config.repos_dir), run.config.github_org, window, run.run_start,
+            log_timeout=run.config.git_log_timeout_seconds,
+            workers=run.config.git_workers,
         )
     except Exception as exc:  # one source failing must not stop the others
         return GithubRead(window=window, status="failed", reason=_crashed(exc))

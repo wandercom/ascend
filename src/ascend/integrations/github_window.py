@@ -11,6 +11,7 @@ merged pull request at its merge time, a review at the time it was submitted.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import json
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -19,7 +20,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel
 
-from ascend.integrations import github
+from ascend.config import _DEFAULTS
+from ascend.integrations import git_history, github
 from ascend.integrations.github_prs import read_pull_requests
 from ascend.sync_windows import Window
 from ascend.worktime import parse_instant
@@ -28,7 +30,6 @@ from ascend.worktime import parse_instant
 # log is read that much earlier than the window (plus a day: git reads a bare
 # timestamp as local time).
 _CONTEXT = timedelta(seconds=github._REWORK_WINDOW_SECONDS) + timedelta(days=1)
-_LOG_FORMAT = "%x1e%H%x1f%an%x1f%ae%x1f%s%x1f%aI%x1f%at%x1f%b"
 _REVIEW_STATES = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
 _MAX_REASONS = 5
 
@@ -55,9 +56,15 @@ def _instant(epoch: int) -> Optional[datetime]:
 
 def read_github(
     members: list[dict[str, Any]], repos_dir: str, github_org: str,
-    window: Window, run_start: datetime,
+    window: Window, run_start: datetime, *,
+    log_timeout: int = _DEFAULTS["git_log_timeout_seconds"],
+    workers: int = _DEFAULTS["git_workers"],
 ) -> GithubRead:
-    """Read commits and pull requests for ``window`` across every repository."""
+    """Read commits and pull requests for ``window`` across every repository.
+
+    ``workers`` repositories are fetched, then have their history read, at
+    the same time; one history read is given up after ``log_timeout`` seconds.
+    """
     read = GithubRead(window=window)
     read.handles = sorted({m["github"] for m in members if m.get("github")})
     handles = set(read.handles)
@@ -79,7 +86,8 @@ def read_github(
         _, _, rc = github._run_cmd(["git", "-C", str(repo), "fetch", "--all", "-q"], timeout=30)
         return rc == 0
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    workers = max(1, workers)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         for repo, fetched in zip(repos, pool.map(fetch, repos)):
             if not fetched:
                 problems.append((
@@ -91,24 +99,24 @@ def read_github(
     seen_commit: set[tuple[str, str]] = set()
     seen_coauthor: set[tuple[str, str]] = set()
 
-    for repo in repos:
-        stdout, _, rc = github._run_cmd([
-            "git", "-C", str(repo), "log", "--all", "--no-merges", "--numstat",
-            f"--since={since_text}", f"--format={_LOG_FORMAT}",
-        ])
-        if rc != 0:
-            problems.append(("failed", f"{repo.name}: git log failed"))
-        else:
-            for record in github._parse_commit_records(stdout):
+    # Histories are read in parallel and folded here, on this thread, in
+    # repository-name order: the first repository in that order keeps a commit.
+    with contextlib.closing(git_history.read_histories(
+        repos, since_text, limit=log_timeout, workers=workers,
+    )) as histories:
+        for repo, history in zip(repos, histories):
+            if history.status != "complete":
+                problems.append((history.status, history.reason or f"{repo.name}: git log failed"))
+            for record in history.records:
                 _take_commit(
                     read, record, repo.name, handles, email_to_handle,
                     touch_index, seen_commit, seen_coauthor,
                 )
-        pulls = read_pull_requests(f"{github_org}/{repo.name}", window, run_start)
-        if pulls.status != "complete":
-            problems.append((pulls.status, pulls.reason or f"{pulls.repo_slug}: read not complete"))
-        if pulls.status != "failed":
-            _take_pulls(read, pulls.merged, pulls.open, repo.name, handles)
+            pulls = read_pull_requests(f"{github_org}/{repo.name}", window, run_start)
+            if pulls.status != "complete":
+                problems.append((pulls.status, pulls.reason or f"{pulls.repo_slug}: read not complete"))
+            if pulls.status != "failed":
+                _take_pulls(read, pulls.merged, pulls.open, repo.name, handles)
 
     read.rework = _rework_events(touch_index)
     read.touches = [
@@ -118,6 +126,9 @@ def read_github(
     ]
     if problems:
         read.status = "failed" if any(s == "failed" for s, _ in problems) else "incomplete"
+        # Failures first, so the listed entries explain a failed status; the
+        # sort is stable, so each kind keeps the order it was found in.
+        problems.sort(key=lambda problem: problem[0] != "failed")
         reasons = [reason for _, reason in problems]
         extra = len(reasons) - _MAX_REASONS
         read.reason = "; ".join(reasons[:_MAX_REASONS]) + (f"; and {extra} more" if extra > 0 else "")

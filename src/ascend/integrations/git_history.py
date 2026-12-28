@@ -1,0 +1,191 @@
+"""One repository's history read: a single ``git log`` under a real time limit.
+
+This is the one place that runs a long git read. It differs from the short
+command runner in three ways: the read is tried once, a read that hits its
+limit is told apart by the limit itself (never by words in git's output), and
+the whole process group is stopped when the limit is hit, so a helper that git
+started cannot keep the run waiting.
+
+Repositories are read at the same time by worker threads. A worker only runs
+the command and parses its own output; ``read_histories`` hands the results
+back in the order the repositories were given, so the caller folds them on one
+thread and the outcome cannot depend on which read finished first.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+from pydantic import BaseModel
+
+from ascend.integrations import github
+
+LOG_FORMAT = "%x1e%H%x1f%an%x1f%ae%x1f%s%x1f%aI%x1f%at%x1f%b"
+_MAX_DETAIL = 160
+# Time a stopped git gets to remove its lock and temporary files before it is killed.
+_GRACE_SECONDS = 2.0
+_URL_LOGIN = re.compile(r"(?<=://)[^/@\s]+@")
+
+
+class HistoryRead(BaseModel):
+    """How one repository's history read went, and the commits it found."""
+
+    repo: str
+    status: str = "complete"  # complete | incomplete | failed
+    reason: Optional[str] = None
+    records: list[dict[str, Any]] = []
+
+
+class _Running:
+    """The git processes alive now, so an abandoned run can stop them all."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._live: set[subprocess.Popen[str]] = set()
+        self._stopped = False
+
+    def start(self, cmd: list[str]) -> Optional[subprocess.Popen[str]]:
+        """Start ``cmd`` in its own process group, or None once stopped."""
+        with self._lock:
+            if self._stopped:
+                return None
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, start_new_session=True,
+            )
+            self._live.add(proc)
+            return proc
+
+    def done(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            self._live.discard(proc)
+
+    def stop_all(self) -> None:
+        with self._lock:
+            self._stopped = True
+            live = list(self._live)
+        _stop_groups(live)
+
+
+def _signal_group(proc: subprocess.Popen[str], signum: int) -> None:
+    """Signal the process and everything it started.
+
+    Stopping the group assumes POSIX (the process leads its own session);
+    elsewhere only the process itself is stopped.
+    """
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signum)
+        elif signum == signal.SIGTERM:
+            proc.terminate()
+        else:
+            proc.kill()
+    except OSError:
+        pass  # already gone
+
+
+def _group_alive(proc: subprocess.Popen[str]) -> bool:
+    if proc.poll() is None:
+        return True
+    if not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(proc.pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _stop_groups(procs: list[subprocess.Popen[str]]) -> None:
+    """Ask each process group to stop; kill what is still there after the grace.
+
+    Asking first lets git remove its lock and temporary files.
+    """
+    for proc in procs:
+        _signal_group(proc, signal.SIGTERM)
+    give_up = time.monotonic() + _GRACE_SECONDS
+    while any(_group_alive(proc) for proc in procs) and time.monotonic() < give_up:
+        time.sleep(0.05)
+    for proc in procs:
+        if _group_alive(proc):
+            _signal_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
+def _abandon(proc: subprocess.Popen[str]) -> None:
+    """Give up on a read: stop its process group and stop listening to it."""
+    _stop_groups([proc])
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            pipe.close()  # a helper outside the group cannot hold the run here
+    try:
+        proc.wait(timeout=_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _first_line(stderr: str) -> str:
+    """The first non-empty line of git's error output, safe to show."""
+    for line in (stderr or "").splitlines():
+        if line.strip():
+            return _URL_LOGIN.sub("", line.strip())[:_MAX_DETAIL]
+    return ""
+
+
+def read_history(
+    repo: Path, since_text: str, limit: int, running: Optional[_Running] = None,
+) -> HistoryRead:
+    """Read ``repo``'s commits since ``since_text``, giving up after ``limit`` seconds."""
+    running = running or _Running()
+    proc = running.start([
+        "git", "-C", str(repo), "log", "--all", "--no-merges", "--numstat",
+        f"--since={since_text}", f"--format={LOG_FORMAT}",
+    ])
+    if proc is None:
+        return HistoryRead(repo=repo.name, status="failed", reason=f"{repo.name}: run stopped")
+    try:
+        stdout, stderr = proc.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        _abandon(proc)
+        return HistoryRead(
+            repo=repo.name, status="incomplete",
+            reason=f"{repo.name}: git log timed out after {limit} seconds",
+        )
+    finally:
+        running.done(proc)
+    if proc.returncode != 0:
+        detail = _first_line(stderr) or f"exit status {proc.returncode}"
+        return HistoryRead(
+            repo=repo.name, status="failed", reason=f"{repo.name}: git log failed: {detail}",
+        )
+    return HistoryRead(repo=repo.name, records=github._parse_commit_records(stdout))
+
+
+def read_histories(
+    repos: list[Path], since_text: str, *, limit: int, workers: int,
+) -> Iterator[HistoryRead]:
+    """Yield every repository's read, in the order given, ``workers`` at a time.
+
+    Close the iterator (or leave it unfinished) and the reads still running
+    are stopped rather than waited for.
+    """
+    running = _Running()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers))
+    futures = [pool.submit(read_history, repo, since_text, limit, running) for repo in repos]
+    try:
+        for future in futures:
+            yield future.result()
+    finally:
+        for future in futures:
+            future.cancel()
+        running.stop_all()
+        pool.shutdown(wait=True)

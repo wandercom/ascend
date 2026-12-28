@@ -213,6 +213,7 @@ def clear_pr_cache() -> None:
 def fetch_all_github(
     members: list[dict[str, str]], repos_dir: str, github_org: str, since: datetime,
     *, until: datetime | None = None, skip_fetch: bool = False,
+    log_timeout: int = 300,
 ) -> dict[str, dict[str, Any]]:
     """Fetch GitHub activity for all members efficiently.
 
@@ -290,7 +291,9 @@ def fetch_all_github(
         ]
         if until:
             log_cmd.insert(-1, f"--until={until.strftime('%Y-%m-%dT%H:%M:%S')}")
-        stdout, _, rc = _run_cmd(log_cmd)
+        # A history read gets the long limit and one attempt: a retry after a
+        # timeout would only double the wait.
+        stdout, _, rc = _run_cmd(log_cmd, timeout=log_timeout, max_retries=0)
         if rc != 0:
             complete = False
         if rc == 0:
