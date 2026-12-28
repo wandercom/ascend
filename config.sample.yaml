@@ -19,6 +19,12 @@ timezone: ""
 
 # GitHub
 github_org: ""
+# Time limit, in whole seconds, for reading one repository's history (git log).
+# Large repositories need minutes; a read that hits the limit is reported, not retried.
+git_log_timeout_seconds: 300
+# How many repositories are fetched, and have their history read, at the same time.
+# 1 means one repository after another.
+git_workers: 8
 
 # Linear — set env var name and team IDs
 linear_api_key_env: LINEAR_API_KEY

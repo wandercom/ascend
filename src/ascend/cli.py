@@ -494,14 +494,16 @@ def _rewrite_args(argv: list[str]) -> list[str]:
 def main(argv: list[str] | None = None) -> None:
     """CLI entry point.
 
-    A time the user gave, or the configured time zone, that cannot be used
-    ends any command with a one-line error and exit code 2.
+    A time the user gave, or a configured value (the time zone, a git
+    setting), that cannot be used ends any command with a one-line error and
+    exit code 2.
     """
+    from ascend.config import ConfigError
     from ascend.output import exit_with_error
     from ascend.worktime import TimeError
     try:
         _dispatch(argv)
-    except TimeError as exc:
+    except (TimeError, ConfigError) as exc:
         exit_with_error(str(exc))
 
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 
 
 ASCEND_HOME = Path.home() / ".ascend"
@@ -18,6 +18,11 @@ DB_PATH = ASCEND_HOME / "ascend.db"
 HISTORY_DIR = ASCEND_HOME / "history"
 TRANSCRIPTS_DIR = ASCEND_HOME / "transcripts"
 SCHEDULES_DIR = ASCEND_HOME / "schedules"
+
+# Reading repositories: the time limit, in seconds, for one repository's
+# history read, and how many repositories are read at the same time.
+GIT_LOG_TIMEOUT_SECONDS = 300
+GIT_WORKERS = 8
 
 _DEFAULTS = {
     "repos_dir": str(Path.home() / "ascend-data" / "repos"),
@@ -29,7 +34,15 @@ _DEFAULTS = {
     "linear_team_id": "",
     "slack_channels": [],
     "github_org": "",
+    "git_log_timeout_seconds": GIT_LOG_TIMEOUT_SECONDS,
+    "git_workers": GIT_WORKERS,
 }
+# Settings that must be a whole number of at least 1.
+_WHOLE_FROM_ONE = ("git_log_timeout_seconds", "git_workers")
+
+
+class ConfigError(ValueError):
+    """A git setting (see ``_WHOLE_FROM_ONE``) with a value that cannot be used."""
 
 
 class AscendConfig(BaseModel):
@@ -49,16 +62,46 @@ class AscendConfig(BaseModel):
     # IANA time zone name (e.g. America/Chicago) that snapshot days are cut in.
     # Empty means the machine's local zone.
     timezone: str = ""
+    # Time limit, in whole seconds, for one repository's history read (git log).
+    git_log_timeout_seconds: int = Field(
+        default=_DEFAULTS["git_log_timeout_seconds"], ge=1, strict=True,
+    )
+    # How many repositories are fetched, and have their history read, at once.
+    git_workers: int = Field(default=_DEFAULTS["git_workers"], ge=1, strict=True)
+
+
+def _stored(path: Path) -> dict:
+    """The values written in the config file (none when there is no file)."""
+    if not path.exists():
+        return {}
+    with open(path) as f:
+        raw = yaml.safe_load(f) or {}
+    return {k: v for k, v in raw.items() if v is not None}
+
+
+def _checked(data: dict, path: Path) -> AscendConfig:
+    """Build the config; a bad git setting is a one-line ConfigError.
+
+    Any other key that fails validation raises as it always has.
+    """
+    try:
+        return AscendConfig(**data)
+    except ValidationError as exc:
+        bad = [e for e in exc.errors() if e["loc"] and e["loc"][0] in _WHOLE_FROM_ONE]
+        if not bad:
+            raise
+        key = bad[0]["loc"][0]
+        raise ConfigError(
+            f"config key {key} must be a whole number of 1 or more, got "
+            f"{bad[0].get('input')!r}; fix it with `ascend config set {key} N` "
+            f"or in {path}"
+        ) from exc
 
 
 def load_config(config_path: Optional[Path] = None) -> AscendConfig:
     """Load config from YAML, falling back to defaults."""
     path = config_path or CONFIG_PATH
-    if path.exists():
-        with open(path) as f:
-            raw = yaml.safe_load(f) or {}
-        return AscendConfig(**{k: v for k, v in raw.items() if v is not None})
-    return AscendConfig()
+    return _checked(_stored(path), path)
 
 
 def save_config(cfg: AscendConfig, config_path: Optional[Path] = None) -> None:
@@ -80,20 +123,28 @@ def get_config_value(key: str, cfg: Optional[AscendConfig] = None) -> str:
 
 
 def set_config_value(key: str, value: str, config_path: Optional[Path] = None) -> AscendConfig:
-    """Set a single config value and save."""
-    cfg = load_config(config_path)
-    data = cfg.model_dump()
-    if key not in data:
+    """Set a single config value and save.
+
+    The new value is checked before anything is written, so a value that
+    cannot be used leaves the file as it was. Setting a key replaces a bad
+    value stored for that same key.
+    """
+    if key not in AscendConfig.model_fields:
         raise KeyError(f"Unknown config key: {key}")
 
     # Coerce types
-    current = data[key]
+    current = AscendConfig.model_fields[key].default
     if isinstance(current, int):
-        value = int(value)
+        try:
+            value = int(value)
+        except ValueError:
+            if key not in _WHOLE_FROM_ONE:
+                raise
+            # Left as text: the check below reports it in one line.
     elif isinstance(current, list):
         value = [v.strip() for v in value.split(",")]
-    data[key] = value
 
-    cfg = AscendConfig(**data)
-    save_config(cfg, config_path)
+    path = config_path or CONFIG_PATH
+    cfg = _checked({**_stored(path), key: value}, path)
+    save_config(cfg, path)
     return cfg
