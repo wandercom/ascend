@@ -35,7 +35,7 @@ def graphql(api_key: str, query: str, variables: dict | None = None,
 
 def api(token: str, method: str, params: dict | None = None, **options: int) -> dict | None:
     record(method, params)
-    if os.getenv("OUTAGE") == "slack":
+    if os.getenv("OUTAGE") == "slack" and method == "conversations.history":
         return None
     return {"ok": True, "channels": [{"name": "orbit", "id": "C12345678"}],
             "messages": [], "has_more": False, "response_metadata": {"next_cursor": ""}}
