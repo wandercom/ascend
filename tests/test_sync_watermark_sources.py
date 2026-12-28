@@ -163,12 +163,9 @@ def test_unknown_timezone(tmp_path: Path) -> None:
     path.write_text(json.dumps(config | {"timezone": bad_zone}))
 
     diagnosis = ws.data("doctor")
-    assert any(
-        check["status"] != "ok" and re.search(
-            r"time[ _-]?zone|Mars/Olympus", f"{check['name']} {check.get('detail', '')}", re.I
-        )
-        for check in diagnosis["checks"]
-    ), diagnosis["checks"]
+    zone, = [check for check in diagnosis["checks"] if check["name"] == "Time zone"]
+    assert zone["status"] != "ok"
+    assert bad_zone in zone["detail"]
     assert bad_zone in ws.run("doctor")
     for name in ("github", "linear", "slack", "snapshots"):
         assert utc(diagnosis["watermarks"][name]["watermark"]) == START
@@ -179,3 +176,9 @@ def test_unknown_timezone(tmp_path: Path) -> None:
         assert result.returncode > 0 and bad_zone in message and "Traceback" not in message, message
         assert ws.rows() == before
         assert marks(ws) == diagnosis["watermarks"]
+
+    for valid in (config["timezone"], ""):
+        path.write_text(json.dumps(config | {"timezone": valid}))
+        checks = ws.data("doctor")["checks"]
+        zone, = [check for check in checks if check["name"] == "Time zone"]
+        assert zone["status"] == "ok"
