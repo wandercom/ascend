@@ -137,7 +137,8 @@ ascend doctor                                # each source's watermark; warns wh
   leaves the watermark alone, because the time in between is still uncovered.
 - **Statuses.** `complete`: everything in the window was read. `incomplete`: the read
   finished but cannot be trusted to hold everything — a pull-request query still returned
-  the 100-row cap for a single second, or `git fetch` failed so local history may be stale.
+  the 100-row cap for a single second, `git fetch` failed so local history may be stale, or
+  a repository's history read hit its time limit.
   `failed`: a read errored. `not_configured`: no API key, team or channel; this is not a
   failure. A source that is `incomplete` or `failed` keeps its watermark and says why (in
   the summary and under `sources` in `--json`), and never holds the other sources back.
@@ -151,6 +152,40 @@ ascend doctor                                # each source's watermark; warns wh
   for one day as one day, so a second run in a day changes no total or average.
 - **Pull requests are never silently truncated.** `gh pr list` returns at most 100 rows; a
   reply of 100 is split into smaller time ranges and read again.
+- **Repository history has its own time limit.** Each repository's history is read with one
+  `git log`, which takes minutes on a large repository. Two config keys control it:
+
+  | Key | Default | Meaning |
+  |-----|---------|---------|
+  | `git_log_timeout_seconds` | `300` | Time limit, in whole seconds, for one repository's history read. Separate from the short limits on small commands such as `git fetch` and `gh pr list`. |
+  | `git_workers` | `8` | How many repositories are fetched, and have their history read, at the same time. `1` means one after another. The stored result is the same for any value. |
+
+  Set them in `~/.ascend/config.yaml` or with `ascend config set KEY VALUE`. Each must be a
+  whole number of 1 or more; any other value ends the command with a one-line error before
+  anything is read or stored.
+- **A history read that hits the limit** is stopped, along with anything `git` started,
+  and is not tried again in that run. `github` is `incomplete` and names the repository
+  and the limit:
+
+  ```text
+  github: incomplete — window 2026-12-01T06:00:00+00:00 to 2026-12-04T18:00:00+00:00; watermark kept (2026-12-01T06:00:00+00:00); orbit: git log timed out after 300 seconds
+  ```
+
+  That repository adds no commits to the run and the others are still read. The `github`
+  and `snapshots` watermarks stay where they were and no snapshot rows are stored for the
+  window; Linear and Slack are not held back. What to do:
+
+  1. Run `ascend sync` again. It is safe to repeat: it covers the same window and stores it
+     once. In a repository cloned without file contents (a partial clone), `git` downloads
+     what the read needs as it goes, and what it downloaded before the limit is kept, so
+     each run gets further.
+  2. If the same repository keeps timing out, raise the limit, for example
+     `ascend config set git_log_timeout_seconds 900`.
+- **A history read that fails** (`git log` exits with an error) makes `github` `failed`.
+  The reason is the repository and the first line of git's error output, for example
+  `orbit: git log failed: fatal: bad object HEAD`. Fix what git reports in that repository
+  and run `ascend sync` again. When several repositories have problems, up to five are
+  listed, followed by `; and K more`.
 - `ascend sync backfill --days N` fills the N whole days before today through the same
   writer: it adds only what is missing and never moves a watermark.
 
