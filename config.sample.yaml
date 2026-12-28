@@ -10,8 +10,12 @@ config_dir: ~/ascend-data/config
 anthropic_api_key_env: ASCEND_ANTHROPIC_API_KEY
 model: claude-sonnet-4-20250514
 
-# Lookback window for sync commands (hours)
+# Lookback for a source's first sync, before it has a watermark (hours)
 default_lookback_hours: 24
+
+# Time zone that snapshot days are cut in (IANA name, e.g. America/Chicago).
+# Empty means this machine's local zone.
+timezone: ""
 
 # GitHub
 github_org: ""

@@ -1,17 +1,25 @@
-"""Sync commands — github, linear, slack, snapshot."""
+"""Sync commands — github, linear, slack, snapshot.
+
+Each source keeps a stored watermark and a run reads from it to the run
+start; see ``ascend.commands.sync_sources``. ``--hours`` and ``--since`` set
+the start of the window for one run.
+"""
 
 from __future__ import annotations
 
 import argparse
-import os
 import sqlite3
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+import sys
+from datetime import timedelta
+from typing import Any, Optional
 
 from ascend.audit import log_operation
+from ascend.commands import sync_sources as sources
 from ascend.config import DB_PATH, load_config
 from ascend.db import get_connection
-from ascend.output import format_table, render_output
+from ascend.output import render_output
+from ascend.sync_windows import SOURCES, Window
+from ascend.worktime import TimeError, day_start, local_date
 
 
 def _get_conn() -> sqlite3.Connection:
@@ -30,39 +38,47 @@ def _resolve_member(member: str, conn: sqlite3.Connection) -> Optional[dict]:
     return dict(row) if row else None
 
 
-def _get_since(args: argparse.Namespace, config) -> datetime:
-    """Get the 'since' datetime from --hours or config default."""
-    hours = getattr(args, "hours", None) or config.default_lookback_hours
-    return datetime.now(timezone.utc) - timedelta(hours=int(hours))
+def _begin(args: argparse.Namespace) -> sources.SyncRun:
+    """Open the workspace and fix the run. A bad --hours/--since is a usage
+    error: exit 2 before anything is read or stored."""
+    config = load_config()
+    conn = _get_conn()
+    try:
+        return sources.start_run(
+            conn, config, hours=getattr(args, "hours", None),
+            since_text=getattr(args, "since", None),
+            member_filter=getattr(args, "member", None),
+            resolve_member=_resolve_member,
+        )
+    except TimeError as exc:
+        conn.close()
+        sys.stderr.write(f"ascend: error: {exc}\n")
+        raise SystemExit(2) from exc
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
     """Run all integrations and take snapshots."""
-    config = load_config()
-    conn = _get_conn()
-    json_mode = getattr(args, "json", False)
-    since = _get_since(args, config)
-    member_filter = getattr(args, "member", None)
+    run = _begin(args)
+    windows = {name: run.window(name) for name in SOURCES}
+    github = sources.github_read(run, sources.union(windows["github"], windows["snapshots"]))
+    linear = sources.linear_read(run, sources.union(windows["linear"], windows["snapshots"]))
 
-    results: dict = {"github": None, "linear": None, "slack": None, "snapshots": None}
+    results: dict[str, Any] = {
+        "github": sources.github_source(run, github, windows["github"]),
+        "linear": sources.linear_source(run, linear, windows["linear"]),
+        "slack": sources.slack_source(run, windows["slack"]),
+    }
+    results["snapshots"], snapshots = sources.snapshots_source(
+        run, github, linear, windows["snapshots"]
+    )
+    results["sources"] = {
+        **{name: results[name]["source"] for name in ("github", "linear", "slack")},
+        "snapshots": snapshots.as_json(),
+    }
+    run.conn.close()
+    log_operation("sync", args={"member": run.member_filter})
 
-    # GitHub
-    results["github"] = _run_github(member_filter, conn, config, since)
-
-    # Linear
-    results["linear"] = _run_linear(member_filter, conn, config, since)
-
-    # Slack
-    results["slack"] = _run_slack(config, since)
-
-    # Snapshots
-    hours = getattr(args, "hours", None) or config.default_lookback_hours
-    results["snapshots"] = _run_snapshots(member_filter, conn, config, hours=int(hours))
-
-    conn.close()
-    log_operation("sync", args={"member": member_filter})
-
-    if json_mode:
+    if getattr(args, "json", False):
         render_output(results, json_mode=True)
     else:
         _print_sync_summary(results)
@@ -70,243 +86,151 @@ def cmd_sync(args: argparse.Namespace) -> None:
 
 def cmd_sync_github(args: argparse.Namespace) -> None:
     """Fetch GitHub data."""
-    config = load_config()
-    conn = _get_conn()
-    since = _get_since(args, config)
-    member_filter = getattr(args, "member", None)
-
-    result = _run_github(member_filter, conn, config, since)
-    conn.close()
-    log_operation("sync github", args={"member": member_filter})
+    run = _begin(args)
+    window = run.window("github")
+    result = sources.github_source(run, sources.github_read(run, window), window)
+    run.conn.close()
+    log_operation("sync github", args={"member": run.member_filter})
 
     if getattr(args, "json", False):
         render_output(result, json_mode=True)
     else:
         _print_github_summary(result)
+        _print_source("github", result["source"])
 
 
 def cmd_sync_linear(args: argparse.Namespace) -> None:
     """Fetch Linear data."""
-    config = load_config()
-    conn = _get_conn()
-    since = _get_since(args, config)
-    member_filter = getattr(args, "member", None)
-
-    result = _run_linear(member_filter, conn, config, since)
-    conn.close()
-    log_operation("sync linear", args={"member": member_filter})
+    run = _begin(args)
+    window = run.window("linear")
+    result = sources.linear_source(run, sources.linear_read(run, window), window)
+    run.conn.close()
+    log_operation("sync linear", args={"member": run.member_filter})
 
     if getattr(args, "json", False):
         render_output(result, json_mode=True)
     else:
         _print_linear_summary(result)
+        _print_source("linear", result["source"])
 
 
 def cmd_sync_slack(args: argparse.Namespace) -> None:
     """Fetch Slack data."""
-    config = load_config()
-    since = _get_since(args, config)
-
-    result = _run_slack(config, since)
+    run = _begin(args)
+    result = sources.slack_source(run, run.window("slack"))
+    run.conn.close()
     log_operation("sync slack")
 
     if getattr(args, "json", False):
         render_output(result, json_mode=True)
     else:
         _print_slack_summary(result)
+        _print_source("slack", result["source"])
 
 
 def cmd_sync_snapshot(args: argparse.Namespace) -> None:
     """Take performance snapshots."""
-    config = load_config()
-    conn = _get_conn()
-    member_filter = getattr(args, "member", None)
-    hours = getattr(args, "hours", None) or 24
-
-    result = _run_snapshots(member_filter, conn, config, hours=hours)
-    conn.close()
-    log_operation("sync snapshot", args={"member": member_filter})
+    run = _begin(args)
+    window = run.window("snapshots")
+    result, report = sources.snapshots_source(
+        run, sources.github_read(run, window), sources.linear_read(run, window), window
+    )
+    run.conn.close()
+    log_operation("sync snapshot", args={"member": run.member_filter})
 
     if getattr(args, "json", False):
         render_output(result, json_mode=True)
-    else:
-        if not result:
-            render_output("No snapshots taken.")
-            return
-        for s in result:
-            errors = ", ".join(s.get("errors", [])) if s.get("errors") else "none"
-            render_output(
-                f"  {s['member_name']}: score={s['score']:.0f} "
-                f"(commits={s['metrics']['commits_count']}, "
-                f"prs_opened={s['metrics']['prs_opened']}, "
-                f"prs_merged={s['metrics']['prs_merged']}, "
-                f"issues={s['metrics']['issues_completed']}) "
-                f"errors=[{errors}]"
-            )
-        render_output(f"\n{len(result)} snapshot(s) taken.")
+        return
+    for s in result:
+        errors = ", ".join(s.get("errors", [])) if s.get("errors") else "none"
+        m = s["metrics"]
+        render_output(
+            f"  {s['member_name']}: score={s['score']:.0f} "
+            f"(commits={m.get('commits_count', 0)}, "
+            f"prs_opened={m.get('prs_opened', 'n/a')}, "
+            f"prs_merged={m.get('prs_merged', 0)}, "
+            f"issues={m.get('issues_completed', 0)}) "
+            f"rows={len(s.get('rows', []))} errors=[{errors}]"
+        )
+    stored = sum(len(s.get("rows", [])) for s in result)
+    render_output(f"\n{stored} snapshot(s) taken." if stored else "No snapshots taken.")
+    _print_source("snapshots", report.as_json())
 
 
 def cmd_sync_backfill(args: argparse.Namespace) -> None:
-    """Backfill historical snapshots from git history, day by day."""
-    config = load_config()
-    conn = _get_conn()
-    member_filter = getattr(args, "member", None)
-    days = getattr(args, "days", 30)
-    skip_linear = getattr(args, "no_linear", False)
+    """Backfill snapshots for past days, through the same windowed writer.
+
+    Covers the ``--days`` whole calendar days before today (workspace time
+    zone). It only adds the slices not already stored, never rewrites a row,
+    never moves a watermark, and carries no point-in-time readings.
+    """
+    from ascend.integrations import window_snapshot
+    from ascend.integrations.linear_window import LinearRead
+
+    run = _begin(args)
     json_mode = getattr(args, "json", False)
+    if run.member_missing:
+        run.conn.close()
+        render_output(f"Member '{run.member_filter}' not found.")
+        return
+    today = local_date(run.run_start, run.zone)
+    window = Window(
+        since=day_start(today - timedelta(days=getattr(args, "days", 30)), run.zone),
+        until=day_start(today, run.zone),
+    )
+    skip_linear = getattr(args, "no_linear", False)
+    github = sources.github_read(run, window)
+    linear = (
+        LinearRead(status="not_configured", reason="skipped (--no-linear)")
+        if skip_linear else sources.linear_read(run, window)
+    )
+    problem = (
+        f"github: {github.status} — {github.reason}" if github.status != "complete"
+        else f"linear: {linear.status} — {linear.reason}" if linear.status == "failed"
+        else None
+    )
+    if problem:
+        run.conn.close()
+        if json_mode:
+            render_output([], json_mode=True)
+        sys.stderr.write(f"Backfill stored nothing ({problem}).\n")
+        raise SystemExit(1)
 
-    from ascend.integrations.snapshot import take_snapshot, take_all_snapshots
-    from ascend.integrations.github import clear_pr_cache, fetch_all_github
+    configured = linear.status == "complete"
+    results = window_snapshot.store_window(
+        run.conn, [run.member] if run.member else run.roster, window, run.run_start,
+        run.zone, run.config.default_lookback_hours, github,
+        linear if configured else None,
+        linear_state="observed" if configured else "skipped" if skip_linear else "unavailable",
+    )
+    run.conn.commit()
+    run.conn.close()
+    log_operation("sync backfill", args={"member": run.member_filter, "days": getattr(args, "days", 30)})
 
-    # Clear PR cache and fetch all repos once upfront
-    clear_pr_cache()
-    if not json_mode:
-        render_output("  Fetching all repos...")
-    # Trigger a single fetch by calling fetch_all_github with a dummy query;
-    # the parallel git fetch runs once, then per-day iterations skip it.
-    fetch_all_github([], str(config.repos_dir), config.github_org,
-                     datetime.now(timezone.utc))
-
-    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    all_results = []
-
-    for day_offset in range(days, 0, -1):
-        day_start = today - timedelta(days=day_offset)
-        day_end = day_start + timedelta(days=1)
-        date_str = day_start.strftime("%Y-%m-%d")
-
-        if member_filter:
-            m = _resolve_member(member_filter, conn)
-            if not m:
-                render_output(f"Member '{member_filter}' not found.")
-                conn.close()
-                return
-            result = take_snapshot(
-                m["id"], m["name"], m.get("github"), conn, config,
-                since=day_start, until=day_end, date_str=date_str,
-                skip_linear=skip_linear, skip_fetch=True,
-                email=m.get("email"), personal_email=m.get("personal_email"),
-            )
-            all_results.append(result)
-        else:
-            day_results = take_all_snapshots(
-                conn, config,
-                since=day_start, until=day_end, date_str=date_str,
-                skip_linear=skip_linear, skip_fetch=True,
-            )
-            all_results.extend(day_results)
-
-        # Progress indicator
-        if not json_mode:
-            active = sum(1 for r in all_results if r["score"] > 0 and r["date"] == date_str)
-            render_output(f"  {date_str}: {active} active member(s)")
-
-    conn.close()
-    log_operation("sync backfill", args={"member": member_filter, "days": days})
-
+    rows = [
+        {"member_id": r["member_id"], "member_name": r["member_name"],
+         "errors": r["errors"], **row}
+        for r in results for row in r["rows"]
+    ]
     if json_mode:
-        render_output(all_results, json_mode=True)
-    else:
-        total_snaps = len(all_results)
-        active_snaps = sum(1 for r in all_results if r["score"] > 0)
-        render_output(f"\nBackfill complete: {total_snaps} snapshots, {active_snaps} with activity.")
-
-
-# -- Internal runners --
-
-def _run_github(member_filter, conn, config, since):
-    from ascend.integrations.github import fetch_member_github, fetch_all_github, clear_pr_cache
-    results = []
-    if member_filter:
-        m = _resolve_member(member_filter, conn)
-        if m and m.get("github"):
-            data = fetch_member_github(
-                m["github"], str(config.repos_dir), config.github_org, since,
-                email=m.get("email"), personal_email=m.get("personal_email"),
-            )
-            results.append({"member": m["name"], "github": m["github"], **data})
-        elif m:
-            results.append({"member": m["name"], "error": "no github handle"})
-        else:
-            return {"error": f"member '{member_filter}' not found", "results": []}
-    else:
-        rows = conn.execute(
-            "SELECT id, name, github, email, personal_email FROM members WHERE status = 'active' AND github IS NOT NULL AND github != ''"
-        ).fetchall()
-        members = [{"name": r["name"], "github": r["github"], "email": r["email"], "personal_email": r["personal_email"]} for r in rows]
-        clear_pr_cache()
-        bulk = fetch_all_github(members, str(config.repos_dir), config.github_org, since)
-        for m in members:
-            handle = m["github"]
-            data = bulk.get(handle, {"commits": [], "prs": {"open": [], "merged": []}})
-            results.append({"member": m["name"], "github": handle, **data})
-    return {"error": None, "results": results}
-
-
-def _run_linear(member_filter, conn, config, since):
-    from ascend.integrations.linear import fetch_member_issues, get_effective_team_ids
-    api_key = os.environ.get(config.linear_api_key_env, "")
-    if not api_key:
-        return {"error": f"{config.linear_api_key_env} not set", "results": []}
-
-    team_ids = get_effective_team_ids(config)
-    if not team_ids:
-        return {"error": "no linear team IDs configured", "results": []}
-
-    results = []
-    if member_filter:
-        m = _resolve_member(member_filter, conn)
-        if m:
-            all_issues = []
-            for tid in team_ids:
-                all_issues.extend(fetch_member_issues(api_key, tid, m["name"], since))
-            results.append({"member": m["name"], "issues": all_issues, "count": len(all_issues)})
-        else:
-            return {"error": f"member '{member_filter}' not found", "results": []}
-    else:
-        rows = conn.execute("SELECT id, name FROM members WHERE status = 'active'").fetchall()
-        for row in rows:
-            all_issues = []
-            for tid in team_ids:
-                all_issues.extend(fetch_member_issues(api_key, tid, row["name"], since))
-            if all_issues:
-                results.append({"member": row["name"], "issues": all_issues, "count": len(all_issues)})
-    return {"error": None, "results": results}
-
-
-def _run_slack(config, since):
-    from ascend.integrations.slack import fetch_channel_activity
-    token = os.environ.get(config.slack_bot_token_env, "")
-    if not token:
-        return {"error": f"{config.slack_bot_token_env} not set", "channels": []}
-
-    channels = config.slack_channels or []
-    if not channels:
-        return {"error": "no slack channels configured", "channels": []}
-
-    results = []
-    for ch in channels:
-        data = fetch_channel_activity(token, ch, since)
-        results.append(data)
-    return {"error": None, "channels": results}
-
-
-def _run_snapshots(member_filter, conn, config, *, hours=24):
-    from ascend.integrations.snapshot import take_snapshot, take_all_snapshots
-    if member_filter:
-        m = _resolve_member(member_filter, conn)
-        if m:
-            result = take_snapshot(
-                m["id"], m["name"], m.get("github"), conn, config,
-                hours=hours,
-                email=m.get("email"), personal_email=m.get("personal_email"),
-            )
-            return [result]
-        return []
-    return take_all_snapshots(conn, config, hours=hours)
+        render_output(rows, json_mode=True)
+        return
+    for date_str in sorted({row["date"] for row in rows}):
+        active = sum(1 for row in rows if row["date"] == date_str and row["score"] > 0)
+        render_output(f"  {date_str}: {active} active member(s)")
+    active_rows = sum(1 for row in rows if row["score"] > 0)
+    render_output(f"\nBackfill complete: {len(rows)} snapshots added, {active_rows} with activity.")
 
 
 # -- Display helpers --
+
+def _print_source(name: str, source: dict) -> None:
+    render_output(sources.SourceReport(
+        status=source["status"], window=Window(**source["window"]),
+        watermark=source["watermark"], watermark_moved=source["watermark_moved"],
+        reason=source["reason"],
+    ).line(name))
+
 
 def _print_sync_summary(results):
     render_output("## Sync Results\n")
@@ -317,8 +241,11 @@ def _print_sync_summary(results):
     render_output("\n### Slack")
     _print_slack_summary(results.get("slack"))
     render_output("\n### Snapshots")
-    snapshots = results.get("snapshots") or []
-    render_output(f"  {len(snapshots)} snapshot(s) taken.")
+    stored = sum(len(s.get("rows", [])) for s in results.get("snapshots") or [])
+    render_output(f"  {stored} snapshot(s) taken.")
+    render_output("\n### Sources")
+    for name in SOURCES:
+        _print_source(name, results["sources"][name])
 
 
 def _print_github_summary(result):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA_SQL = """\
 -- Schema version tracking
@@ -133,7 +133,16 @@ CREATE TABLE IF NOT EXISTS performance_snapshots (
     source TEXT NOT NULL,  -- github, linear, manual
     metrics TEXT NOT NULL,  -- JSON blob
     score REAL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    window_start TEXT,  -- ISO-8601 UTC; the row covers [window_start, window_end)
+    window_end TEXT
+);
+
+-- Sync watermarks: per source, the end of its last completed window
+CREATE TABLE IF NOT EXISTS sync_watermarks (
+    source TEXT PRIMARY KEY,
+    watermark TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- Coaching entries
@@ -201,11 +210,17 @@ CREATE TABLE IF NOT EXISTS consequential_actions (
 
 
 def get_connection(db_path: Path) -> sqlite3.Connection:
-    """Open a connection with WAL mode and foreign keys enabled."""
+    """Open a connection with WAL mode and foreign keys enabled.
+
+    An existing database is brought up to the windowed-sync schema here, so
+    the change applies itself on first use by any command.
+    """
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    from ascend.sync_state import migrate
+    migrate(conn)
     return conn
 
 
@@ -252,7 +267,7 @@ def check_db(db_path: Path) -> dict:
         "members", "member_flags", "teams", "team_members",
         "meetings", "meeting_items", "goals",
         "performance_snapshots", "coaching_entries", "schedules",
-        "flags", "investigations", "consequential_actions",
+        "flags", "investigations", "consequential_actions", "sync_watermarks",
     ]
     counts = {}
     missing = []

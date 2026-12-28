@@ -26,13 +26,16 @@ query($teamId: ID!, $after: DateTimeOrDuration!, $first: Int!, $cursor: String) 
     orderBy: updatedAt
   ) {
     nodes {
+      id
       identifier
       title
-      state { name }
+      state { name type }
       priority
       assignee { name displayName }
       labels { nodes { name } }
+      createdAt
       updatedAt
+      completedAt
       url
     }
     pageInfo { hasNextPage endCursor }
