@@ -147,3 +147,35 @@ def test_invalid_windows(tmp_path: Path) -> None:
             result = ws.invoke(command, "--since", *args)
             assert result.returncode > 0 and "Traceback" not in result.stderr
             assert (ws.rows(), marks(ws)) == before
+
+
+def test_unknown_timezone(tmp_path: Path) -> None:
+    """Addendum 5. A zone typo must be diagnosable without syncing or reporting wrong days."""
+    ws = Workspace(tmp_path, configured=True)
+    ws.run("sync")
+    before = ws.rows()
+    assert before
+    ws.pull(START + HOUR)
+    ws.now += 2 * HOUR
+    bad_zone = "Mars/Olympus"
+    path = tmp_path / ".ascend" / "config.yaml"
+    config = json.loads(path.read_text())
+    path.write_text(json.dumps(config | {"timezone": bad_zone}))
+
+    diagnosis = ws.data("doctor")
+    assert any(
+        check["status"] != "ok" and re.search(
+            r"time[ _-]?zone|Mars/Olympus", f"{check['name']} {check.get('detail', '')}", re.I
+        )
+        for check in diagnosis["checks"]
+    ), diagnosis["checks"]
+    assert bad_zone in ws.run("doctor")
+    for name in ("github", "linear", "slack", "snapshots"):
+        assert utc(diagnosis["watermarks"][name]["watermark"]) == START
+
+    for command in ("sync", "report-analysis"):
+        result = ws.invoke(command)
+        message = result.stdout + result.stderr
+        assert result.returncode > 0 and bad_zone in message and "Traceback" not in message, message
+        assert ws.rows() == before
+        assert marks(ws) == diagnosis["watermarks"]
