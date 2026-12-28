@@ -25,3 +25,14 @@ class History(Workspace):
 
     def direct(self, **actions: dict) -> None:
         self.settings["HISTORY_ACTIONS"] = json.dumps(actions)
+
+    def change(self, hours_ago: int, subject: str, author: str = "quillbot",
+               **files: str) -> None:
+        from ..sync_watermark_support import HOUR
+
+        for stem, contents in files.items():
+            (self.repo / f"{stem}.py").write_text(contents)
+        self.git("add", "-A")
+        stamp = (self.now - hours_ago * HOUR).isoformat()
+        self.git("-c", "user.name=" + author, "-c", f"user.email={author}@example.invalid",
+                 "commit", "-qm", subject, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
