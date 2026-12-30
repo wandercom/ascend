@@ -38,11 +38,11 @@ _DEFAULTS = {
     "git_workers": GIT_WORKERS,
 }
 # Settings that must be a whole number of at least 1.
-_WHOLE_FROM_ONE = ("git_log_timeout_seconds", "git_workers")
+_WHOLE_FROM_ONE = ("default_lookback_hours", "git_log_timeout_seconds", "git_workers")
 
 
 class ConfigError(ValueError):
-    """A git setting (see ``_WHOLE_FROM_ONE``) with a value that cannot be used."""
+    """A setting (see ``_WHOLE_FROM_ONE``) with a value that cannot be used."""
 
 
 class AscendConfig(BaseModel):
@@ -51,7 +51,9 @@ class AscendConfig(BaseModel):
     config_dir: str = _DEFAULTS["config_dir"]
     anthropic_api_key_env: str = "ASCEND_ANTHROPIC_API_KEY"
     model: str = _DEFAULTS["model"]
-    default_lookback_hours: int = _DEFAULTS["default_lookback_hours"]
+    default_lookback_hours: int = Field(
+        default=_DEFAULTS["default_lookback_hours"], ge=1,
+    )
     linear_team_id: str = _DEFAULTS["linear_team_id"]
     linear_api_key_env: str = "LINEAR_API_KEY"
     linear_team_ids: list[str] = []
@@ -80,22 +82,26 @@ def _stored(path: Path) -> dict:
 
 
 def _checked(data: dict, path: Path) -> AscendConfig:
-    """Build the config; a bad git setting is a one-line ConfigError.
+    """Build the config; report out-of-range integers in one line.
 
     Any other key that fails validation raises as it always has.
     """
     try:
         return AscendConfig(**data)
     except ValidationError as exc:
-        bad = [e for e in exc.errors() if e["loc"] and e["loc"][0] in _WHOLE_FROM_ONE]
-        if not bad:
-            raise
-        key = bad[0]["loc"][0]
-        raise ConfigError(
-            f"config key {key} must be a whole number of 1 or more, got "
-            f"{bad[0].get('input')!r}; fix it with `ascend config set {key} N` "
-            f"or in {path}"
-        ) from exc
+        for error in exc.errors():
+            if not error["loc"] or error["loc"][0] not in _WHOLE_FROM_ONE:
+                continue
+            key = error["loc"][0]
+            # Keep the original validation error for non-integer lookback values.
+            if key == "default_lookback_hours" and error["type"] != "greater_than_equal":
+                continue
+            raise ConfigError(
+                f"config key {key} must be a whole number of 1 or more, got "
+                f"{error.get('input')!r}; fix it with `ascend config set {key} N` "
+                f"or in {path}"
+            ) from exc
+        raise
 
 
 def load_config(config_path: Optional[Path] = None) -> AscendConfig:
@@ -137,7 +143,9 @@ def set_config_value(key: str, value: str, config_path: Optional[Path] = None) -
     if isinstance(current, int):
         try:
             value = int(value)
-        except ValueError:
+        except ValueError as exc:
+            if key == "default_lookback_hours":
+                raise ValueError(f"config key {key} must be a whole number, got {value!r}") from exc
             if key not in _WHOLE_FROM_ONE:
                 raise
             # Left as text: the check below reports it in one line.
