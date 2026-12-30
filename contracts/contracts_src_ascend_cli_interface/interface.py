@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import argparse
+
 # Module invariants:
 #   - All multi-word commands must be accessible via both space-separated and hyphenated forms
 #   - Command handlers are always lazy-loaded (imported only when command is invoked)

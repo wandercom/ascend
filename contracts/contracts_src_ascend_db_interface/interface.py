@@ -29,6 +29,15 @@ def __getattr__(name: str) -> str:
     raise AttributeError(name)
 
 
+def __dir__() -> list[str]:
+    from importlib.util import find_spec
+
+    names = list(globals())
+    if find_spec("ascend") is not None:
+        names.append("_SCHEMA_SQL")
+    return names
+
+
 SCHEMA_VERSION = 3
 from pathlib import Path
 from sqlite3 import Connection

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 # Module invariants:
 #   - ANSI color codes are constant: RESET='\033[0m', BOLD='\033[1m', DIM='\033[2m', GREEN='\033[32m', YELLOW='\033[33m', RED='\033[31m', CYAN='\033[36m'
 #   - JSON serialization always uses indent=2 and default=str

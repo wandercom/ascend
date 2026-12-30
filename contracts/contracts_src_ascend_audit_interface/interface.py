@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any, Optional
+
 # Module invariants:
 #   - Audit log is append-only (never modified or deleted by this module)
 #   - Each audit entry is a single JSON line (JSONL format)

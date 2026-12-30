@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import argparse
+
 # Module invariants:
 #   - Command names in _rewrite_args must exactly match subparser names in _build_parser
 #   - All subcommands support --json flag for JSON output where applicable

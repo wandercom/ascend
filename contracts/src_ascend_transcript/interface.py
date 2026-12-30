@@ -4,6 +4,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+from pathlib import Path
+from typing import Optional
+
 # Module invariants:
 #   - SPEAKER_PATTERN matches lines like 'Name: text' or '**Name**: text' with speaker names 2-60 chars
 #   - FILENAME_DATE_PATTERN matches 'YYYY-MM-DD_Name.txt' or 'YYYY-MM-DD_Name.md' (case-insensitive)

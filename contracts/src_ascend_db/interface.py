@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import pathlib
+import sqlite3
+
 # Module invariants:
 #   - SCHEMA_VERSION = 3
 #   - WAL mode enabled for all connections
@@ -24,6 +27,15 @@ def __getattr__(name: str) -> str:
 
         return _SCHEMA_SQL
     raise AttributeError(name)
+
+
+def __dir__() -> list[str]:
+    from importlib.util import find_spec
+
+    names = list(globals())
+    if find_spec("ascend") is not None:
+        names.append("_SCHEMA_SQL")
+    return names
 
 
 SCHEMA_VERSION = 3

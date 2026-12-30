@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Any, Optional
+
 # Module invariants:
 #   - _MAX_INPUT_CHARS = 100000 (constant maximum input text length)
 #   - All public functions return None or empty collections on error (no exceptions propagate)

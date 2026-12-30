@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 # Module invariants:
 #   - ASCEND_HOME is always ~/.ascend
 #   - CONFIG_PATH is always ~/.ascend/config.yaml unless overridden by parameter

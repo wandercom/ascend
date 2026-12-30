@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Any, Optional
+
 # Module invariants:
 #   - _MAX_INPUT_CHARS = 100_000 - Maximum input text length before truncation
 #   - _SUMMARY_SYSTEM_PROMPT - Fixed system prompt for summarization
