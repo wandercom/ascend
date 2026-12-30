@@ -389,13 +389,14 @@ def test_get_config_value_malformed_yaml(temp_config_dir, malformed_yaml_content
     """Get config value when cfg is None and config file is malformed."""
     config_path = temp_config_dir / "malformed.yaml"
     config_path.write_text(malformed_yaml_content)
-    
+    original = config_path.read_bytes()
+
     with patch('ascend.config.CONFIG_PATH', config_path):
-        with pytest.raises(Exception) as exc_info:
+        with pytest.raises(yaml.YAMLError) as exc_info:
             get_config_value("model", None)
-        
-        # Should raise yaml_parse_error
-        assert "yaml" in str(exc_info.typename).lower() or "parse" in str(exc_info.value).lower()
+
+    assert isinstance(exc_info.value, yaml.YAMLError)
+    assert config_path.read_bytes() == original
 
 
 def test_get_config_value_io_error(temp_config_dir):

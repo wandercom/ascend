@@ -113,6 +113,21 @@ def test_load_config_patched_at_owner():
     assert "ascend.config.load_config" in set(_patch_targets(case))
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "test_get_config_value_malformed_yaml",
+        "test_load_config_malformed_yaml",
+        "test_set_config_value_malformed_existing_yaml",
+    ],
+)
+def test_contract_accepts_yaml_scanner_error(case, tmp_path):
+    from tests.src_ascend_config import contract_test
+
+    malformed = "\nrepos_dir: /test\n  bad_indent: value\nmodel: [unclosed bracket\n"
+    getattr(contract_test, case)(tmp_path, malformed)
+
+
 def test_audit_serialization_error_uses_real_object():
     case = _case("audit", "test_log_operation_json_serialization_error")
     assert any(
