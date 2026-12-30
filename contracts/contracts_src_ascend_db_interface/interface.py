@@ -1,16 +1,16 @@
 # === Ascend SQLite Database Layer (contracts_src_ascend_db_interface) v1 ===
 #  Dependencies: sqlite3, pathlib
-# SQLite database layer for the Ascend engineering management CLI. Provides connection management, schema initialization with versioning, and health checks for a database storing teams, members, meetings, goals, performance snapshots, coaching entries, and schedules. Implements full-text search on meeting transcripts using FTS5.
+# SQLite database layer for the Ascend engineering management CLI. Provides connection management, schema initialization with versioning, and health checks. The schema includes schema_version, teams, members, member_flags, team_members, meetings, meeting_items, goals, performance_snapshots, sync_watermarks, coaching_entries, schedules, flags, investigations, consequential_actions, and the meetings_fts virtual table for full-text search.
 
 # Module invariants:
-#   - SCHEMA_VERSION constant is 2
-#   - _SCHEMA_SQL contains CREATE TABLE IF NOT EXISTS statements for: schema_version, teams, members, member_flags, team_members, meetings, meeting_items, goals, performance_snapshots, coaching_entries, schedules
+#   - SCHEMA_VERSION constant is 4
+#   - _SCHEMA_SQL contains CREATE TABLE IF NOT EXISTS statements for: schema_version, teams, members, member_flags, team_members, meetings, meeting_items, goals, performance_snapshots, coaching_entries, schedules, flags, investigations, consequential_actions, sync_watermarks
 #   - _SCHEMA_SQL creates FTS5 virtual table meetings_fts for full-text search
 #   - _SCHEMA_SQL creates triggers (meetings_ai, meetings_ad, meetings_au) to sync meetings table with meetings_fts
 #   - All connections use WAL journal mode
 #   - All connections have foreign key constraints enabled
 #   - All connections use sqlite3.Row as row_factory
-#   - check_db expects tables: members, member_flags, teams, team_members, meetings, meeting_items, goals, performance_snapshots, coaching_entries, schedules
+#   - check_db expects tables: members, member_flags, teams, team_members, meetings, meeting_items, goals, performance_snapshots, coaching_entries, schedules, flags, investigations, consequential_actions, sync_watermarks
 
 #Path =  # pathlib.Path - filesystem path object
 
@@ -18,9 +18,7 @@
 
 #Row =  # sqlite3.Row - row factory for dict-like access to query results
 
-# Re-exported from the implementation rather than duplicated: a second copy of the
-# schema literal would drift, which is exactly how SCHEMA_VERSION ended up
-# documented as 2 while the code had moved to 3.
+# Re-export the implementation schema to avoid duplicating the SQL.
 def __getattr__(name: str) -> str:
     if name == "_SCHEMA_SQL":
         from ascend.db import _SCHEMA_SQL
@@ -38,7 +36,7 @@ def __dir__() -> list[str]:
     return names
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 from pathlib import Path
 from sqlite3 import Connection
 from sqlite3 import Row
@@ -78,7 +76,7 @@ def init_db(
     db_path: Path,
 ) -> Connection:
     """
-    Creates the database file (if needed), applies the schema if not present or outdated, and returns an open connection. Checks current schema version and only applies schema updates if current version is less than SCHEMA_VERSION (3). Creates parent directories if they don't exist.
+    Creates the database file (if needed), applies the schema if not present or outdated, and returns an open connection. Checks current schema version and only applies schema updates if current version is less than SCHEMA_VERSION (4). Creates parent directories if they don't exist.
 
     Preconditions:
       - db_path is a valid Path object
@@ -86,7 +84,7 @@ def init_db(
     Postconditions:
       - Database file exists at db_path
       - All parent directories of db_path exist
-      - Schema is at SCHEMA_VERSION (3)
+      - Schema is at SCHEMA_VERSION (4)
       - schema_version table has entry for SCHEMA_VERSION
       - All tables, triggers, and FTS5 virtual tables are created
       - Returns open connection with WAL mode and foreign keys enabled

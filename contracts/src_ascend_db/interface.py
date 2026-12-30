@@ -1,6 +1,6 @@
 # === Ascend SQLite Database Layer (src_ascend_db) v1 ===
 #  Dependencies: sqlite3, pathlib
-# SQLite database layer for Ascend engineering management CLI. Provides connection management, schema initialization with versioning, and health check capabilities. Manages tables for teams, members, meetings, goals, performance snapshots, coaching entries, and schedules with full-text search support.
+# SQLite database layer for Ascend engineering management CLI. Provides connection management, schema initialization with versioning, and health checks. The schema includes schema_version, teams, members, member_flags, team_members, meetings, meeting_items, goals, performance_snapshots, sync_watermarks, coaching_entries, schedules, flags, investigations, consequential_actions, and the meetings_fts virtual table for full-text search.
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ import pathlib
 import sqlite3
 
 # Module invariants:
-#   - SCHEMA_VERSION = 3
+#   - SCHEMA_VERSION = 4
+#   - _SCHEMA_SQL contains CREATE TABLE IF NOT EXISTS statements for: schema_version, teams, members, member_flags, team_members, meetings, meeting_items, goals, performance_snapshots, sync_watermarks, coaching_entries, schedules, flags, investigations, consequential_actions
+#   - _SCHEMA_SQL creates FTS5 virtual table meetings_fts for full-text search
 #   - WAL mode enabled for all connections
 #   - Foreign keys enabled for all connections
 #   - Row factory set to sqlite3.Row for all connections
@@ -18,9 +20,7 @@ import sqlite3
 
 #Connection =  # sqlite3.Connection from standard library
 
-# Re-exported from the implementation rather than duplicated: a second copy of the
-# schema literal would drift, which is exactly how SCHEMA_VERSION ended up
-# documented as 2 while the code had moved to 3.
+# Re-export the implementation schema to avoid duplicating the SQL.
 def __getattr__(name: str) -> str:
     if name == "_SCHEMA_SQL":
         from ascend.db import _SCHEMA_SQL
@@ -38,7 +38,7 @@ def __dir__() -> list[str]:
     return names
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 from pathlib import Path
 from sqlite3 import Connection
 
@@ -77,7 +77,7 @@ def init_db(
     db_path: pathlib.Path,
 ) -> sqlite3.Connection:
     """
-    Create the database and apply the schema if needed. Creates parent directories, checks current schema version, and upgrades schema if current version is less than SCHEMA_VERSION (3). Returns an open connection.
+    Create the database and apply the schema if needed. Creates parent directories, checks current schema version, and upgrades schema if current version is less than SCHEMA_VERSION (4). Returns an open connection.
 
     Preconditions:
       - db_path is a valid Path object
@@ -85,7 +85,7 @@ def init_db(
     Postconditions:
       - Database file exists at db_path
       - Parent directories of db_path exist
-      - Schema version is SCHEMA_VERSION (3)
+      - Schema version is SCHEMA_VERSION (4)
       - All tables, triggers, and FTS5 virtual tables are created
       - Returns open connection with WAL mode and foreign keys enabled
       - Changes are committed to database

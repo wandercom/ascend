@@ -1,7 +1,7 @@
 {
   "component_id": "contracts_contracts_src_ascend_db_interface_interface",
   "name": "Ascend SQLite Database Interface",
-  "description": "SQLite database layer for the Ascend engineering management CLI. Provides connection management, schema initialization with versioning, and health checks for a database storing teams, members, meetings, goals, performance snapshots, coaching entries, and schedules. Implements full-text search on meeting transcripts using FTS5.",
+  "description": "SQLite database layer for the Ascend engineering management CLI. Provides connection management, schema initialization with versioning, and health checks. The schema includes schema_version, teams, members, member_flags, team_members, meetings, meeting_items, goals, performance_snapshots, sync_watermarks, coaching_entries, schedules, flags, investigations, consequential_actions, and the meetings_fts virtual table for full-text search.",
   "version": 1,
   "types": [
     {
@@ -140,7 +140,7 @@
     },
     {
       "name": "init_db",
-      "description": "Creates the database file (if needed), applies the schema if not present or outdated, and returns an open connection. Checks current schema version and only applies schema updates if current version is less than SCHEMA_VERSION (2). Creates parent directories if they don't exist.",
+      "description": "Creates the database file (if needed), applies the schema if not present or outdated, and returns an open connection. Checks current schema version and only applies schema updates if current version is less than SCHEMA_VERSION (4). Creates parent directories if they don't exist.",
       "inputs": [
         {
           "name": "db_path",
@@ -178,7 +178,7 @@
       "postconditions": [
         "Database file exists at db_path",
         "All parent directories of db_path exist",
-        "Schema is at SCHEMA_VERSION (2)",
+        "Schema is at SCHEMA_VERSION (4)",
         "schema_version table has entry for SCHEMA_VERSION",
         "All tables, triggers, and FTS5 virtual tables are created",
         "Returns open connection with WAL mode and foreign keys enabled"
@@ -287,14 +287,14 @@
   ],
   "dependency_contracts": {},
   "invariants": [
-    "SCHEMA_VERSION constant is 2",
-    "_SCHEMA_SQL contains CREATE TABLE IF NOT EXISTS statements for: schema_version, teams, members, member_flags, team_members, meetings, meeting_items, goals, performance_snapshots, coaching_entries, schedules",
+    "SCHEMA_VERSION constant is 4",
+    "_SCHEMA_SQL contains CREATE TABLE IF NOT EXISTS statements for: schema_version, teams, members, member_flags, team_members, meetings, meeting_items, goals, performance_snapshots, coaching_entries, schedules, flags, investigations, consequential_actions, sync_watermarks",
     "_SCHEMA_SQL creates FTS5 virtual table meetings_fts for full-text search",
     "_SCHEMA_SQL creates triggers (meetings_ai, meetings_ad, meetings_au) to sync meetings table with meetings_fts",
     "All connections use WAL journal mode",
     "All connections have foreign key constraints enabled",
     "All connections use sqlite3.Row as row_factory",
-    "check_db expects tables: members, member_flags, teams, team_members, meetings, meeting_items, goals, performance_snapshots, coaching_entries, schedules"
+    "check_db expects tables: members, member_flags, teams, team_members, meetings, meeting_items, goals, performance_snapshots, coaching_entries, schedules, flags, investigations, consequential_actions, sync_watermarks"
   ],
   "requires": [],
   "processing_register": "",
