@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch, mock_open, MagicMock
 from pydantic import ValidationError
 
 # Import the component under test
-from src.ascend.config import (
+from ascend.config import (
     AscendConfig,
     load_config,
     save_config,
@@ -111,7 +111,7 @@ def empty_yaml_content():
 
 def test_load_config_default_path_no_file(temp_config_dir):
     """Load config when no file exists at default path, should return AscendConfig with defaults."""
-    with patch('src_ascend_config.CONFIG_PATH', temp_config_dir / "config.yaml"):
+    with patch('ascend.config.CONFIG_PATH', temp_config_dir / "config.yaml"):
         config = load_config(None)
         
         # Should return a valid AscendConfig instance
@@ -182,11 +182,12 @@ def test_load_config_malformed_yaml(temp_config_dir, malformed_yaml_content):
     config_file = temp_config_dir / "malformed.yaml"
     config_file.write_text(malformed_yaml_content)
     
-    with pytest.raises(Exception) as exc_info:
+    original = config_file.read_bytes()
+    with pytest.raises(yaml.YAMLError) as exc_info:
         load_config(config_file)
-    
-    # Should raise yaml_parse_error
-    assert "yaml" in str(exc_info.typename).lower() or "parse" in str(exc_info.value).lower()
+
+    assert isinstance(exc_info.value, yaml.YAMLError)
+    assert config_file.read_bytes() == original
 
 
 def test_load_config_invalid_values(temp_config_dir, invalid_values_yaml):
@@ -225,7 +226,7 @@ def test_save_config_default_path(temp_config_dir, valid_config):
     """Save config to default path, creating parent directories."""
     config_path = temp_config_dir / "config.yaml"
     
-    with patch('src_ascend_config.CONFIG_PATH', config_path):
+    with patch('ascend.config.CONFIG_PATH', config_path):
         save_config(valid_config, None)
         
         # Config file should exist
@@ -345,7 +346,7 @@ def test_get_config_value_load_from_disk(temp_config_dir, valid_yaml_content):
     config_path = temp_config_dir / "config.yaml"
     config_path.write_text(valid_yaml_content)
     
-    with patch('src_ascend_config.CONFIG_PATH', config_path):
+    with patch('ascend.config.CONFIG_PATH', config_path):
         value = get_config_value("repos_dir", None)
         
         # Should load from disk and return value
@@ -389,7 +390,7 @@ def test_get_config_value_malformed_yaml(temp_config_dir, malformed_yaml_content
     config_path = temp_config_dir / "malformed.yaml"
     config_path.write_text(malformed_yaml_content)
     
-    with patch('src_ascend_config.CONFIG_PATH', config_path):
+    with patch('ascend.config.CONFIG_PATH', config_path):
         with pytest.raises(Exception) as exc_info:
             get_config_value("model", None)
         
@@ -403,7 +404,7 @@ def test_get_config_value_io_error(temp_config_dir):
     config_path.write_text("model: test")
     config_path.chmod(0o000)
     
-    with patch('src_ascend_config.CONFIG_PATH', config_path):
+    with patch('ascend.config.CONFIG_PATH', config_path):
         try:
             with pytest.raises((PermissionError, OSError, IOError)):
                 get_config_value("model", None)
@@ -504,11 +505,12 @@ def test_set_config_value_malformed_existing_yaml(temp_config_dir, malformed_yam
     config_path = temp_config_dir / "config.yaml"
     config_path.write_text(malformed_yaml_content)
     
-    with pytest.raises(Exception) as exc_info:
+    original = config_path.read_bytes()
+    with pytest.raises(yaml.YAMLError) as exc_info:
         set_config_value("model", "new-model", config_path)
-    
-    # Should raise yaml_parse_error
-    assert "yaml" in str(exc_info.typename).lower() or "parse" in str(exc_info.value).lower()
+
+    assert isinstance(exc_info.value, yaml.YAMLError)
+    assert config_path.read_bytes() == original
 
 
 def test_set_config_value_io_error(temp_config_dir):
@@ -533,7 +535,7 @@ def test_set_config_value_io_error(temp_config_dir):
 
 def test_invariant_ascend_home():
     """Verify ASCEND_HOME is always ~/.ascend."""
-    from src.ascend.config import ASCEND_HOME
+    from ascend.config import ASCEND_HOME
     
     expected_home = Path.home() / ".ascend"
     assert ASCEND_HOME == expected_home
@@ -541,7 +543,7 @@ def test_invariant_ascend_home():
 
 def test_invariant_config_path():
     """Verify CONFIG_PATH is always ~/.ascend/config.yaml."""
-    from src.ascend.config import CONFIG_PATH
+    from ascend.config import CONFIG_PATH
     
     expected_path = Path.home() / ".ascend" / "config.yaml"
     assert CONFIG_PATH == expected_path
@@ -549,7 +551,7 @@ def test_invariant_config_path():
 
 def test_invariant_db_path():
     """Verify DB_PATH is always ~/.ascend/ascend.db."""
-    from src.ascend.config import DB_PATH
+    from ascend.config import DB_PATH
     
     expected_path = Path.home() / ".ascend" / "ascend.db"
     assert DB_PATH == expected_path
@@ -557,7 +559,7 @@ def test_invariant_db_path():
 
 def test_invariant_history_dir():
     """Verify HISTORY_DIR is always ~/.ascend/history."""
-    from src.ascend.config import HISTORY_DIR
+    from ascend.config import HISTORY_DIR
     
     expected_path = Path.home() / ".ascend" / "history"
     assert HISTORY_DIR == expected_path
@@ -565,7 +567,7 @@ def test_invariant_history_dir():
 
 def test_invariant_transcripts_dir():
     """Verify TRANSCRIPTS_DIR is always ~/.ascend/transcripts."""
-    from src.ascend.config import TRANSCRIPTS_DIR
+    from ascend.config import TRANSCRIPTS_DIR
     
     expected_path = Path.home() / ".ascend" / "transcripts"
     assert TRANSCRIPTS_DIR == expected_path
@@ -573,7 +575,7 @@ def test_invariant_transcripts_dir():
 
 def test_invariant_schedules_dir():
     """Verify SCHEDULES_DIR is always ~/.ascend/schedules."""
-    from src.ascend.config import SCHEDULES_DIR
+    from ascend.config import SCHEDULES_DIR
     
     expected_path = Path.home() / ".ascend" / "schedules"
     assert SCHEDULES_DIR == expected_path
@@ -604,7 +606,7 @@ def test_invariant_no_none_values(temp_config_dir):
 
 def test_invariant_defaults_exist():
     """Verify _DEFAULTS dict provides fallback values."""
-    from src.ascend.config import _DEFAULTS
+    from ascend.config import _DEFAULTS
     
     # _DEFAULTS should exist and contain values
     assert isinstance(_DEFAULTS, dict)

@@ -22,7 +22,22 @@ import tempfile
 import os
 
 # Import the module under test
-from src.ascend.scheduler import *
+from ascend.scheduler import (
+    _CRON_WEEKDAY_TO_PYTHON,
+    _DAY_MAP,
+    _cron_to_calendar_intervals,
+    _expand_field,
+    _find_ascend_path,
+    compute_next_run,
+    describe_cron,
+    generate_plist,
+    load_plist,
+    parse_cron,
+    remove_plist,
+    schedule_to_cron,
+    unload_plist,
+    write_plist,
+)
 
 
 # ============================================================================
@@ -432,7 +447,7 @@ class TestFindAscendPath:
         mock_which.assert_called_once_with('ascend')
     
     @patch('shutil.which')
-    @patch('pathlib.Path.exists')
+    @patch('pathlib.Path.exists', autospec=True)
     def test_find_ascend_path_common_location(self, mock_exists, mock_which):
         """Find ascend in common installation location."""
         mock_which.return_value = None
@@ -499,7 +514,7 @@ class TestCronToCalendarIntervals:
 class TestGeneratePlist:
     """Tests for generate_plist function."""
     
-    @patch('src_ascend_scheduler._find_ascend_path')
+    @patch('ascend.scheduler._find_ascend_path')
     def test_generate_plist_metadata(self, mock_find):
         """Generate plist metadata (label, ascend_path, log_path)."""
         mock_find.return_value = '/usr/local/bin/ascend'
@@ -515,7 +530,7 @@ class TestGeneratePlist:
         assert ascend_path == '/usr/local/bin/ascend'
         assert log_path == "/tmp/schedules/daily_backup.log"
     
-    @patch('src_ascend_scheduler._find_ascend_path')
+    @patch('ascend.scheduler._find_ascend_path')
     def test_generate_plist_special_chars(self, mock_find):
         """Generate plist metadata with special characters in schedule name."""
         mock_find.return_value = '/usr/local/bin/ascend'
@@ -534,25 +549,23 @@ class TestGeneratePlist:
 class TestWritePlist:
     """Tests for write_plist function."""
     
-    @patch('src_ascend_scheduler._cron_to_calendar_intervals')
-    @patch('src_ascend_scheduler.generate_plist')
+    @patch('ascend.scheduler._cron_to_calendar_intervals')
+    @patch('ascend.scheduler._find_ascend_path')
     @patch('pathlib.Path.mkdir')
     @patch('pathlib.Path.write_text')
-    @patch('pathlib.Path.expanduser')
-    def test_write_plist_creates_directory(self, mock_expanduser, mock_write, mock_mkdir, mock_gen, mock_cron_to_cal):
+    @patch('pathlib.Path.home')
+    def test_write_plist_creates_directory(self, mock_home, mock_write, mock_mkdir, mock_find, mock_cron_to_cal):
         """Write plist file and create LaunchAgents directory if needed."""
         mock_cron_to_cal.return_value = '<dict><key>Hour</key><integer>9</integer></dict>'
-        mock_gen.return_value = ('com.ascend.schedule.test', '/usr/local/bin/ascend', '/tmp/test.log')
-        
-        mock_home = Path('/home/user')
-        mock_expanduser.return_value = mock_home / 'Library' / 'LaunchAgents' / 'test.plist'
-        
+        mock_find.return_value = '/usr/local/bin/ascend'
+        mock_home.return_value = Path('/home/user')
+
         result = write_plist("test_schedule", "0 9 * * *", Path("/tmp/schedules"))
         
         assert isinstance(result, Path) or result is None or isinstance(result, (str, type(Path())))
         mock_mkdir.assert_called()
     
-    @patch('src_ascend_scheduler._cron_to_calendar_intervals')
+    @patch('ascend.scheduler._cron_to_calendar_intervals')
     def test_write_plist_invalid_cron(self, mock_cron_to_cal):
         """Raise InvalidCronExpression for malformed cron."""
         mock_cron_to_cal.side_effect = Exception("InvalidCronExpression")
@@ -631,7 +644,7 @@ class TestUnloadPlist:
 class TestRemovePlist:
     """Tests for remove_plist function."""
     
-    @patch('src_ascend_scheduler.unload_plist')
+    @patch('ascend.scheduler.unload_plist')
     @patch('pathlib.Path.exists')
     @patch('pathlib.Path.unlink')
     def test_remove_plist_success(self, mock_unlink, mock_exists, mock_unload):
@@ -711,7 +724,7 @@ class TestInvariants:
         assert dom_field == '1'  # First day of month
         assert month_field == '1,4,7,10'  # Jan, Apr, Jul, Oct
     
-    @patch('src_ascend_scheduler._find_ascend_path')
+    @patch('ascend.scheduler._find_ascend_path')
     def test_invariant_launchd_label_format(self, mock_find):
         """LaunchAgents label format is com.ascend.schedule.{schedule_name}."""
         mock_find.return_value = '/usr/local/bin/ascend'
@@ -722,7 +735,7 @@ class TestInvariants:
         assert label.endswith("my_schedule")
         assert label == "com.ascend.schedule.my_schedule"
     
-    @patch('src_ascend_scheduler._find_ascend_path')
+    @patch('ascend.scheduler._find_ascend_path')
     def test_invariant_log_file_format(self, mock_find):
         """Log file format is {schedules_dir}/{schedule_name}.log."""
         mock_find.return_value = '/usr/local/bin/ascend'
@@ -770,7 +783,7 @@ class TestEdgeCases:
         parts = result.split()
         assert parts[2] == '31'
     
-    @patch('src_ascend_scheduler._find_ascend_path')
+    @patch('ascend.scheduler._find_ascend_path')
     @patch('pathlib.Path.exists')
     def test_generate_plist_path_with_spaces(self, mock_exists, mock_find):
         """Handle schedule names and paths with spaces."""

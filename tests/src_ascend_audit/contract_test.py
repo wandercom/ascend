@@ -2,7 +2,7 @@
 Contract tests for src_ascend_audit module.
 
 This test suite verifies the audit logging functionality according to the contract.
-Tests are isolated using tmp_path fixtures and mock ascend.config to redirect
+Tests are isolated using tmp_path fixtures and patch ascend.audit.HISTORY_DIR to redirect
 the audit path to temporary directories.
 """
 
@@ -12,24 +12,18 @@ import os
 import stat
 from pathlib import Path
 from datetime import datetime
-from unittest.mock import Mock, patch, mock_open, MagicMock
 from typing import Any
 
 # Import the module under test
-from src.ascend.audit import _audit_path, log_operation, read_audit
+from ascend.audit import _audit_path, log_operation, read_audit
 
 
 @pytest.fixture
 def mock_history_dir(tmp_path, monkeypatch):
-    """Fixture to mock HISTORY_DIR from ascend.config with a tmp_path."""
+    """Fixture to mock HISTORY_DIR from ascend.audit with a tmp_path."""
     history_dir = tmp_path / "history"
     
-    # Mock the ascend.config module
-    mock_config = Mock()
-    mock_config.HISTORY_DIR = history_dir
-    
-    monkeypatch.setattr("src_ascend_audit.config", mock_config)
-    
+    monkeypatch.setattr("ascend.audit.HISTORY_DIR", history_dir)
     return history_dir
 
 
@@ -226,13 +220,8 @@ class TestLogOperation:
             def __str__(self):
                 raise TypeError("Cannot convert to string")
         
-        # Mock json.dump to raise TypeError
-        with patch('src_ascend_audit.json.dump') as mock_dump:
-            mock_dump.side_effect = TypeError("Object not serializable")
-            
-            # TypeError is raised for non-serializable objects
-            with pytest.raises(TypeError):
-                log_operation(command, {"obj": NonSerializable()}, None, None)
+        with pytest.raises(TypeError):
+            log_operation(command, {"obj": NonSerializable()}, None, None)
     
     def test_log_operation_partial_optional_params(self, mock_history_dir):
         """Test log_operation with some optional parameters (only args and result)."""

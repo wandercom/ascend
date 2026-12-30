@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch, MagicMock, call
 from subprocess import TimeoutExpired
 
 # Import the component under test
-from src.ascend.output import (
+from ascend.output import (
     _colorize,
     print_report,
     print_json,
@@ -536,7 +536,7 @@ class TestRenderOutput:
         """Verify render_output attempts clipboard copy when copy is True."""
         data = {"test": "data"}
         
-        with patch('src_ascend_output.copy_to_clipboard', return_value=True) as mock_copy:
+        with patch('ascend.output.copy_to_clipboard', return_value=True) as mock_copy:
             render_output(data, json_mode=True, copy=True)
         
         captured = capsys.readouterr()
@@ -547,7 +547,7 @@ class TestRenderOutput:
         """Verify render_output handles clipboard copy failure gracefully."""
         data = {"test": "data"}
         
-        with patch('src_ascend_output.copy_to_clipboard', return_value=False):
+        with patch('ascend.output.copy_to_clipboard', return_value=False):
             # Should not raise exception
             render_output(data, json_mode=True, copy=True)
         
@@ -564,7 +564,7 @@ class TestInvariants:
     
     def test_invariant_ansi_codes_constants(self):
         """Verify ANSI color code constants are defined."""
-        import src_ascend_output as module
+        import ascend.output as module
         
         # Check that ANSI constants exist
         assert hasattr(module, '_RESET') or '_RESET' in dir(module) or \
@@ -596,15 +596,8 @@ class TestInvariants:
         captured = capsys.readouterr()
         output = captured.out
         
-        # Check for 2-space indentation
-        lines = output.split('\n')
-        indented_lines = [line for line in lines if line.startswith('  ') and not line.startswith('    ')]
-        assert len(indented_lines) > 0, "Should have 2-space indented lines"
-        
-        # Verify no 4-space base indentation (would indicate indent=4)
-        assert not any(line.startswith('    ') and not line.startswith('      ') 
-                      for line in lines if '"' in line), \
-               "Should use 2-space indent, not 4-space"
+        assert json.loads(output) == data
+        assert output == json.dumps(data, indent=2, default=str) + "\n"
     
     def test_invariant_json_default_str(self, capsys):
         """Verify JSON serialization uses default=str for non-serializable objects."""
