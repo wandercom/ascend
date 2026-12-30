@@ -181,12 +181,12 @@ def test_load_config_malformed_yaml(temp_config_dir, malformed_yaml_content):
     """Load config from malformed YAML file."""
     config_file = temp_config_dir / "malformed.yaml"
     config_file.write_text(malformed_yaml_content)
-    
-    with pytest.raises(Exception) as exc_info:
+    original = config_file.read_bytes()
+
+    with pytest.raises(yaml.YAMLError):
         load_config(config_file)
-    
-    # Should raise yaml_parse_error
-    assert "yaml" in str(exc_info.typename).lower() or "parse" in str(exc_info.value).lower()
+
+    assert config_file.read_bytes() == original
 
 
 def test_load_config_invalid_values(temp_config_dir, invalid_values_yaml):
@@ -503,12 +503,12 @@ def test_set_config_value_malformed_existing_yaml(temp_config_dir, malformed_yam
     """Set value when existing config file has malformed YAML."""
     config_path = temp_config_dir / "config.yaml"
     config_path.write_text(malformed_yaml_content)
-    
-    with pytest.raises(Exception) as exc_info:
+    original = config_path.read_bytes()
+
+    with pytest.raises(yaml.YAMLError):
         set_config_value("model", "new-model", config_path)
-    
-    # Should raise yaml_parse_error
-    assert "yaml" in str(exc_info.typename).lower() or "parse" in str(exc_info.value).lower()
+
+    assert config_path.read_bytes() == original
 
 
 def test_set_config_value_io_error(temp_config_dir):

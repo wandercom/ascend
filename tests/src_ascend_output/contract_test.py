@@ -596,15 +596,8 @@ class TestInvariants:
         captured = capsys.readouterr()
         output = captured.out
         
-        # Check for 2-space indentation
-        lines = output.split('\n')
-        indented_lines = [line for line in lines if line.startswith('  ') and not line.startswith('    ')]
-        assert len(indented_lines) > 0, "Should have 2-space indented lines"
-        
-        # Verify no 4-space base indentation (would indicate indent=4)
-        assert not any(line.startswith('    ') and not line.startswith('      ') 
-                      for line in lines if '"' in line), \
-               "Should use 2-space indent, not 4-space"
+        assert json.loads(output) == data
+        assert output == json.dumps(data, indent=2, default=str) + "\n"
     
     def test_invariant_json_default_str(self, capsys):
         """Verify JSON serialization uses default=str for non-serializable objects."""
