@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TypedDict
 
 # Day name → cron weekday (0=Sunday in cron, but Python weekday 0=Monday)
 _DAY_MAP = {
@@ -47,8 +47,15 @@ _PLIST_TEMPLATE = """\
 """
 
 
+class CronFields(TypedDict):
+    minute: str
+    hour: str
+    dom: str
+    month: str
+    dow: str
+
+
 def schedule_to_cron(
-    *,
     daily: bool = False,
     weekdays: bool = False,
     weekly: Optional[str] = None,

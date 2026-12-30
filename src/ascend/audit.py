@@ -16,7 +16,6 @@ def _audit_path() -> Path:
 
 def log_operation(
     command: str,
-    *,
     args: Optional[dict] = None,
     result: Optional[str] = None,
     error: Optional[str] = None,
