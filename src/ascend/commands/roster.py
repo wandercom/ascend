@@ -6,6 +6,7 @@ import argparse
 import csv
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
@@ -36,9 +37,11 @@ def _row_to_member(row: sqlite3.Row, conn: sqlite3.Connection) -> Member:
 def _resolve_member(identifier: str, conn: sqlite3.Connection) -> Optional[sqlite3.Row]:
     """Find a member by name, github, email, or id."""
     if identifier.isdigit():
-        return conn.execute("SELECT * FROM members WHERE id = ?", (int(identifier),)).fetchone()
+        row = conn.execute("SELECT * FROM members WHERE id = ?", (identifier,)).fetchone()
+        if row:
+            return row
     row = conn.execute("SELECT * FROM members WHERE github = ?", (identifier,)).fetchone()
-    if row:
+    if row or identifier.isdigit():
         return row
     row = conn.execute("SELECT * FROM members WHERE LOWER(name) = LOWER(?)", (identifier,)).fetchone()
     if row:
@@ -338,23 +341,24 @@ def cmd_roster_import(args: argparse.Namespace) -> None:
     """Import members from CSV or team-tracker directory."""
     path = Path(args.file)
     if not path.exists():
-        render_output(f"Error: path '{path}' not found")
+        error = f"path '{path}' not found"
+        if getattr(args, "json", False):
+            render_output({"error": error}, json_mode=True)
+        else:
+            render_output(f"Error: {error}")
         return
 
-    conn = _get_conn()
-    imported = 0
-    skipped = 0
+    with closing(_get_conn()) as conn:
+        if path.is_file() and path.suffix == ".csv":
+            imported, skipped = _import_csv(path, conn)
+        elif path.is_dir():
+            imported, skipped = _import_team_tracker(path, conn)
+        else:
+            render_output(
+                f"Error: unsupported file type '{path.suffix}'. Use .csv or a team-tracker directory."
+            )
+            return
 
-    if path.is_file() and path.suffix == ".csv":
-        imported, skipped = _import_csv(path, conn)
-    elif path.is_dir():
-        imported, skipped = _import_team_tracker(path, conn)
-    else:
-        conn.close()
-        render_output(f"Error: unsupported file type '{path.suffix}'. Use .csv or a team-tracker directory.")
-        return
-
-    conn.close()
     log_operation("roster import", args={"file": str(path), "imported": imported, "skipped": skipped})
 
     if getattr(args, "json", False):
