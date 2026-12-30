@@ -224,6 +224,21 @@ def test_rejected_update(model, action):
     model.check()
 
 
+def test_nonfinite_target(goal_store):
+    store = goal_store("goals")
+    args = GOAL + ["create", "Check 2", "--member", "1", "--type", "key_result",
+                   "--target", "inf"]
+    _check_error(_capture(args, invalid=True))
+    store.check()
+
+
+def test_finite_target_after_completion(model):
+    model.act("finish", 0)
+    model.check()
+    model.act("advance", 0)
+    model.check()
+
+
 @pytest.mark.parametrize("value", ["inf", "-inf", "nan", "1e999"])
 @pytest.mark.parametrize("completed", [False, True])
 def test_nonfinite_progress(model, value, completed):
