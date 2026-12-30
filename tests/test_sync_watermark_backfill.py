@@ -2,7 +2,7 @@
 import json
 import random
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent import futures
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from io import StringIO
@@ -79,17 +79,16 @@ def paired(argv: list[str]) -> list[dict]:
         spans = covered(*args, **kwargs)
         if current_thread() is caller and peer is None:
             peer = pool.submit(run)
-            # Let the peer commit first if possible. A serialized writer may
-            # hold the write lock until this call returns.
-            wait([peer], timeout=0.25)
+            # The initial coverage read precedes the write lock. Resume with
+            # its stale result only after the peer has committed.
+            peer.result()
         return spans
 
     with patch.object(sync, "render_output", lambda data, **kw: outputs.append(data)), \
             patch.object(window_snapshot, "covered_spans", interleave), \
-            ThreadPoolExecutor(max_workers=1) as pool:
+            futures.ThreadPoolExecutor(max_workers=1) as pool:
         run()
         assert peer is not None
-        peer.result(timeout=10)
     assert len(outputs) == 2
     return [row for batch in outputs for row in batch]
 
@@ -252,6 +251,30 @@ def test_overlapping_backfills(tmp_path: Path) -> None:
                 for action in actions(seed, 50):
                     step(action)
     assert monotonic() - start < 30
+
+
+@pytest.mark.parametrize("kind", ["one", "pair"])
+def test_backfill_without_worker_deadlines(tmp_path: Path, kind: str) -> None:
+    deadlines = []
+    wait = futures.wait
+    result = futures.Future.result
+
+    def observe_wait(workers, timeout=None):
+        if timeout is not None:
+            deadlines.append(timeout)
+        return wait(workers, timeout)
+
+    def observe_result(future, timeout=None):
+        if timeout is not None:
+            deadlines.append(timeout)
+        return result(future, timeout)
+
+    with ExitStack() as stack:
+        step = state(2, tmp_path / kind, stack)
+        with patch.object(futures, "wait", observe_wait), \
+                patch.object(futures.Future, "result", observe_result):
+            step((kind, 1, 1))
+    assert deadlines == []
 
 
 def test_concurrent_backfills(tmp_path: Path) -> None:
