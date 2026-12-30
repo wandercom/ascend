@@ -2,6 +2,8 @@
 #  Dependencies: json, subprocess, sys, typing
 # Output formatting utilities for terminal output with ANSI colors, JSON serialization, clipboard integration, and markdown table formatting. Provides functions for colorizing markdown-formatted reports, printing to stdout/stderr, copying to clipboard via pbcopy, and unified output rendering.
 
+from __future__ import annotations
+
 # Module invariants:
 #   - ANSI color codes are constant: RESET='\033[0m', BOLD='\033[1m', DIM='\033[2m', GREEN='\033[32m', YELLOW='\033[33m', RED='\033[31m', CYAN='\033[36m'
 #   - JSON serialization always uses indent=2 and default=str

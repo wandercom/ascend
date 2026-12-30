@@ -2,6 +2,8 @@
 #  Dependencies: json, datetime, pathlib, typing, ascend.config
 # Append-only JSONL audit log for recording and reading operation history. Provides functions to log commands with arguments, results, and errors, and to retrieve recent audit entries.
 
+from __future__ import annotations
+
 # Module invariants:
 #   - Audit log is append-only (never modified or deleted by this module)
 #   - Each audit entry is a single JSON line (JSONL format)

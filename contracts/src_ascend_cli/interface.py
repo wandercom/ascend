@@ -2,6 +2,8 @@
 #  Dependencies: argparse, sys, ascend
 # Command-line interface for Ascend engineering management tool. Builds argument parser with 50+ subcommands for roster, team, meeting, sync, report, plan, coach, and schedule operations. Rewrites space-separated commands to hyphenated form and dispatches to command handlers via lazy imports.
 
+from __future__ import annotations
+
 # Module invariants:
 #   - Command names in _rewrite_args must exactly match subparser names in _build_parser
 #   - All subcommands support --json flag for JSON output where applicable

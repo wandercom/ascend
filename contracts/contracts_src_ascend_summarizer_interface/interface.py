@@ -2,6 +2,8 @@
 #  Dependencies: anthropic, pydantic, ascend.audit, ascend.config, json, logging, os, re
 # Meeting transcript processing module that uses Claude API to summarize transcripts, extract structured action items/decisions/topics, analyze sentiment, and generate 1:1 meeting preparation plans. Handles text truncation, JSON parsing, and graceful degradation on API failures.
 
+from __future__ import annotations
+
 # Module invariants:
 #   - _MAX_INPUT_CHARS = 100_000 - Maximum input text length before truncation
 #   - _SUMMARY_SYSTEM_PROMPT - Fixed system prompt for summarization

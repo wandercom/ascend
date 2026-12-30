@@ -21,7 +21,14 @@
 # Re-exported from the implementation rather than duplicated: a second copy of the
 # schema literal would drift, which is exactly how SCHEMA_VERSION ended up
 # documented as 2 while the code had moved to 3.
-from ascend.db import _SCHEMA_SQL  # noqa: F401
+def __getattr__(name: str) -> str:
+    if name == "_SCHEMA_SQL":
+        from ascend.db import _SCHEMA_SQL
+
+        return _SCHEMA_SQL
+    raise AttributeError(name)
+
+
 SCHEMA_VERSION = 3
 from pathlib import Path
 from sqlite3 import Connection
