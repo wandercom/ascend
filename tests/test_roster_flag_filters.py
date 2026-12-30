@@ -125,8 +125,8 @@ def listing(group, tag, status=None):
     return project(request(*args))
 
 
-def interrupt(i, tag):
-    # Simulate losing the connection after the real insert, before commit.
+def interrupt(db, i, tag, verb="flag"):
+    # Keep the writer alive until a second connection has acquired the lock.
     with closing(roster._get_conn()) as conn:
         class Interrupted:
             def __getattr__(self, name):
@@ -134,15 +134,21 @@ def interrupt(i, tag):
 
             def commit(self):
                 assert conn.in_transaction
-                assert conn.execute(
+                row = conn.execute(
                     "SELECT 1 FROM member_flags WHERE member_id = ? AND flag = ?",
                     (i, tag),
                 ).fetchone()
+                if verb == "flag":
+                    assert row
+                else:
+                    assert row is None
                 raise KeyboardInterrupt
 
         with patch.object(roster, "_get_conn", return_value=Interrupted()):
             with pytest.raises(KeyboardInterrupt):
-                request("roster", "flag", str(i), tag)
+                request("roster", verb, str(i), tag)
+        db.execute("BEGIN IMMEDIATE")
+        db.rollback()
 
 
 def missing_member(verb, capsys):
@@ -153,6 +159,9 @@ def missing_member(verb, capsys):
     out, err = capsys.readouterr()
     message = json.loads(out or err)
     assert "not found" in str(message).lower()
+    assert isinstance(message, dict)
+    assert isinstance(message.get("error"), str)
+    assert "not found" in message["error"].lower()
 
 
 def incomplete_filter(capsys):
@@ -178,6 +187,8 @@ def overlap(flags, i, group, tag):
 
     with patch.object(roster, "_row_to_member", read):
         actual = listing(group, tag)
+    if before:
+        assert removed
     if not removed:
         request("roster", "unflag", str(i), tag)
         flags.discard((i, tag))
@@ -208,7 +219,7 @@ def step(db, flags, action, capsys):
     elif kind == "incomplete":
         incomplete_filter(capsys)
     elif kind == "interrupt":
-        interrupt(i, tag)
+        interrupt(db, i, tag)
     elif kind == "overlap":
         issue = overlap(flags, i, group, tag)
     elif kind == "show":
@@ -225,6 +236,9 @@ def step(db, flags, action, capsys):
     if got != want:
         label = "blank-filter" if tag == "" else "filtered-list"
         issue = label, (want, got)
+    for team_id in range(1, len(TEAMS) + 1):
+        if team_id != group:
+            assert listing(team_id, tag, status) == expected(flags, team_id, tag, status)
     assert listing(None, None) == expected(flags)
     check_storage(db, flags)
     return issue
@@ -292,9 +306,19 @@ def test_retries_preserve_other_flags(make_roster):
 def test_interrupted_insert_releases_lock(make_roster):
     with closing(make_roster()) as db:
         request("roster", "flag", "1", "pto")
-        interrupt(2, "pto")
+        interrupt(db, 2, "pto")
         check_storage(db, {(1, "pto")})
         assert listing(1, "pto") == expected({(1, "pto")}, 1, "pto")
+
+
+def test_interrupted_delete_releases_lock(make_roster):
+    with closing(make_roster()) as db:
+        request("roster", "flag", "1", "pto")
+        request("roster", "flag", "2", "pto")
+        flags = {(1, "pto"), (2, "pto")}
+        interrupt(db, 2, "pto", "unflag")
+        check_storage(db, flags)
+        assert listing(1, "pto") == expected(flags, 1, "pto")
 
 
 def test_both_membership_paths_and_status(make_roster):

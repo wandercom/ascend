@@ -290,8 +290,8 @@ def cmd_roster_flag(args: argparse.Namespace) -> None:
         conn.commit()
     except sqlite3.IntegrityError:
         pass  # Already flagged
-
-    conn.close()
+    finally:
+        conn.close()
     log_operation("roster flag", args={"member": args.member, "flag": args.flag})
     render_output(f"Flagged {row['name']} as '{args.flag}'", json_mode=getattr(args, "json", False))
 
@@ -305,12 +305,14 @@ def cmd_roster_unflag(args: argparse.Namespace) -> None:
         _member_not_found(args)
         return
 
-    conn.execute(
-        "DELETE FROM member_flags WHERE member_id = ? AND flag = ?",
-        (row["id"], args.flag),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute(
+            "DELETE FROM member_flags WHERE member_id = ? AND flag = ?",
+            (row["id"], args.flag),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     log_operation("roster unflag", args={"member": args.member, "flag": args.flag})
     render_output(f"Removed '{args.flag}' from {row['name']}", json_mode=getattr(args, "json", False))
 
