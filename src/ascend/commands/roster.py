@@ -385,8 +385,11 @@ def _import_csv(path: Path, conn: sqlite3.Connection) -> tuple[int, int]:
             # Clean slack handle
             slack = slack.lstrip("@")
 
-            # Check for existing
-            existing = conn.execute("SELECT id FROM members WHERE github = ?", (github,)).fetchone()
+            existing = None
+            if github:
+                existing = conn.execute("SELECT id FROM members WHERE github = ?", (github,)).fetchone()
+            elif email:
+                existing = conn.execute("SELECT id FROM members WHERE email = ?", (email,)).fetchone()
             if existing:
                 skipped += 1
                 continue
@@ -394,7 +397,7 @@ def _import_csv(path: Path, conn: sqlite3.Connection) -> tuple[int, int]:
             conn.execute(
                 """INSERT INTO members (name, email, github, slack, status)
                    VALUES (?, ?, ?, ?, 'active')""",
-                (name, email, github, slack),
+                (name, email, github or None, slack),
             )
             imported += 1
 

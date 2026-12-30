@@ -55,6 +55,18 @@ def import_row(tmp_path, monkeypatch, capsys):
         yield run
 
 
+@pytest.mark.parametrize("second, expected", [(4, (2, 0)), (3, (1, 1))])
+def test_blank_github_in_one_csv(tmp_path, second, expected):
+    path = tmp_path / "members.csv"
+    path.write_text(
+        "unit3,u3@example.invalid,s3,\n"
+        f"unit{second},u{second}@example.invalid,s{second},\n",
+        encoding="utf-8",
+    )
+    with closing(init_db(tmp_path / "roster.db")) as db:
+        assert roster._import_csv(path, db) == expected
+
+
 @pytest.mark.parametrize("order", [(3, 4), (4, 3)])
 def test_distinct_members_and_retries(import_row, order):
     for number in order * 2:
