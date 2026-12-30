@@ -382,24 +382,28 @@ def _import_csv(path: Path, conn: sqlite3.Connection) -> tuple[int, int]:
 
             # Extract email from "Name <email>" format
             email_match = re.search(r"<(.+?)>", email_full)
-            email = email_match.group(1) if email_match else email_full
+            email = email_match.group(1).strip() if email_match else email_full
 
             # Clean slack handle
             slack = slack.lstrip("@")
 
-            if github and conn.execute("SELECT id FROM members WHERE github = ?", (github,)).fetchone():
+            if github and conn.execute(
+                "SELECT id FROM members WHERE github = ? COLLATE NOCASE", (github,)
+            ).fetchone():
                 skipped += 1
                 continue
 
             if email:
-                existing = conn.execute(
-                    "SELECT id, github FROM members WHERE email = ?", (email,)
-                ).fetchone()
-                if existing:
-                    if github and not existing["github"]:
+                matches = conn.execute(
+                    "SELECT id, github FROM members WHERE email = ? COLLATE NOCASE LIMIT 2",
+                    (email,),
+                ).fetchall()
+                if matches:
+                    # A shared address is not enough to choose which member to update.
+                    if github and len(matches) == 1 and not matches[0]["github"]:
                         conn.execute(
                             "UPDATE members SET github = ?, updated_at = datetime('now') WHERE id = ?",
-                            (github, existing["id"]),
+                            (github, matches[0]["id"]),
                         )
                         imported += 1
                     else:
