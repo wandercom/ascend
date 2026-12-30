@@ -10,11 +10,12 @@ Tests cover:
 import argparse
 import sys
 import pytest
-from unittest.mock import Mock, patch, MagicMock, call
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from io import StringIO
 
 # Import the component under test
-from src.ascend import cli
+from ascend import cli
 
 
 class TestBuildParser:
@@ -91,31 +92,25 @@ class TestBuildParser:
                 assert isinstance(subparser, argparse.ArgumentParser)
     
     def test_build_parser_default_days_value(self):
-        """Invariant: default value for 'days' parameter is 30 in report and plan commands."""
+        """Only the two analysis commands default to a 90-day window."""
         parser = cli._build_parser()
-        
-        # Get subparsers
-        subparsers_action = None
-        for action in parser._actions:
-            if isinstance(action, argparse._SubParsersAction):
-                subparsers_action = action
-                break
-        
-        if not subparsers_action or not subparsers_action.choices:
-            pytest.skip("No subparsers found")
-        
-        # Check report and plan commands for 'days' default
-        days_defaults_found = []
-        for name, subparser in subparsers_action.choices.items():
-            if 'report' in name or 'plan' in name:
-                for action in subparser._actions:
-                    if hasattr(action, 'dest') and action.dest == 'days':
-                        days_defaults_found.append((name, action.default))
-        
-        # If any days parameters exist, they should default to 30
-        for name, default in days_defaults_found:
-            assert default == 30, f"Command {name} has days default {default}, expected 30"
-    
+        subparsers = next(
+            action for action in parser._actions
+            if isinstance(action, argparse._SubParsersAction)
+        )
+        analysis_commands = {'report-analysis', 'coach-outliers'}
+        days_commands = set()
+        for name, subparser in subparsers.choices.items():
+            for action in subparser._actions:
+                if action.dest == 'days':
+                    days_commands.add(name)
+                    expected = 90 if name in analysis_commands else 30
+                    assert action.default == expected, (
+                        f"Command {name} has days default {action.default}, expected {expected}"
+                    )
+
+        assert analysis_commands <= days_commands
+
     def test_build_parser_default_status_meeting_items(self):
         """Invariant: default status filter for meeting-items is 'open'."""
         parser = cli._build_parser()
@@ -388,37 +383,23 @@ class TestMain:
         output = captured.out + captured.err
         assert len(output) > 0
     
-    @patch('src.ascend.cli.roster')
-    def test_main_recognized_command_invokes_handler(self, mock_roster_module):
+    @patch('ascend.commands.roster.cmd_roster_list')
+    def test_main_recognized_command_invokes_handler(self, mock_handler):
         """Happy path: invokes corresponding handler function for recognized command."""
-        # Mock the handler function
-        mock_handler = Mock()
-        mock_roster_module.list = mock_handler
-        
-        # This might still exit or raise, so we wrap it
-        try:
-            cli.main(['roster-list'])
-        except (SystemExit, AttributeError):
-            # Some implementations may exit cleanly or raise AttributeError if handler doesn't exist
-            pass
-        
-        # Check if handler was attempted to be called
-        # Since we don't know the exact implementation, we just verify no crash on valid command
-    
+        cli.main(['roster-list'])
+
+        expected = cli._build_parser().parse_args(['roster-list'])
+        mock_handler.assert_called_once_with(expected)
+
     @patch('sys.argv', ['ascend', 'roster', 'list'])
-    def test_main_with_none_argv(self):
+    @patch('ascend.commands.roster.cmd_roster_list')
+    def test_main_with_none_argv(self, mock_handler):
         """Happy path: handles None argv (uses sys.argv[1:])."""
-        # When argv is None, main should use sys.argv[1:]
-        with patch('src.ascend.cli.roster') as mock_roster:
-            mock_handler = Mock()
-            mock_roster.list = mock_handler
-            
-            try:
-                cli.main(None)
-            except (SystemExit, AttributeError, TypeError):
-                # May exit or fail if handler doesn't exist
-                pass
-    
+        cli.main(None)
+
+        expected = cli._build_parser().parse_args(['roster-list'])
+        mock_handler.assert_called_once_with(expected)
+
     def test_main_help_flag(self, capsys):
         """Happy path: handles --help flag without error."""
         with pytest.raises(SystemExit) as exc_info:
@@ -444,33 +425,22 @@ class TestMain:
         output = captured.out + captured.err
         assert len(output) > 0
     
-    @patch('src.ascend.cli.roster')
-    def test_main_rewriting_integration(self, mock_roster_module):
+    @patch('ascend.commands.roster.cmd_roster_list')
+    def test_main_rewriting_integration(self, mock_handler):
         """Integration: full pipeline test with argument rewriting."""
-        # Test that space-separated commands get rewritten and dispatched
-        mock_handler = Mock()
-        mock_roster_module.list = mock_handler
-        
-        try:
-            cli.main(['roster', 'list'])
-        except (SystemExit, AttributeError):
-            # May exit or fail depending on implementation
-            pass
-        
-        # The key is that 'roster list' should be rewritten to 'roster-list'
-        # We verify by checking that no exception is raised during rewriting
-    
-    @patch('src.ascend.cli.roster')
-    def test_main_command_with_arguments(self, mock_roster_module):
+        cli.main(['roster', 'list'])
+
+        expected = cli._build_parser().parse_args(['roster-list'])
+        mock_handler.assert_called_once_with(expected)
+
+    @patch('ascend.commands.roster.cmd_roster_list')
+    def test_main_command_with_arguments(self, mock_handler):
         """Integration: command with additional arguments."""
-        mock_handler = Mock()
-        mock_roster_module.list = mock_handler
-        
-        try:
-            cli.main(['roster-list', '--json'])
-        except (SystemExit, AttributeError):
-            pass
-    
+        cli.main(['roster-list', '--json'])
+
+        expected = cli._build_parser().parse_args(['roster-list', '--json'])
+        mock_handler.assert_called_once_with(expected)
+
     def test_main_invalid_flag(self, capsys):
         """Error case: handles invalid flags gracefully."""
         with pytest.raises(SystemExit) as exc_info:
@@ -483,17 +453,14 @@ class TestMain:
         output = captured.out + captured.err
         assert len(output) > 0
     
-    @patch('src.ascend.cli.team')
-    def test_main_different_command(self, mock_team_module):
+    @patch('ascend.commands.team.cmd_team_list')
+    def test_main_different_command(self, mock_handler):
         """Happy path: test a different command to ensure routing works."""
-        mock_handler = Mock()
-        mock_team_module.list = mock_handler
-        
-        try:
-            cli.main(['team', 'list'])
-        except (SystemExit, AttributeError):
-            pass
-    
+        cli.main(['team', 'list'])
+
+        expected = cli._build_parser().parse_args(['team-list'])
+        mock_handler.assert_called_once_with(expected)
+
     def test_main_preserves_argument_order(self):
         """Integration: verify argument order is preserved through pipeline."""
         # Test with a command that has multiple arguments
@@ -503,59 +470,42 @@ class TestMain:
             # We're mainly testing that the pipeline doesn't crash
             pass
     
-    @patch('src.ascend.cli.meeting')
-    def test_main_meeting_command(self, mock_meeting_module):
+    @patch('ascend.commands.meeting.cmd_meeting_list')
+    def test_main_meeting_command(self, mock_handler):
         """Happy path: test meeting-related command."""
-        mock_handler = Mock()
-        mock_meeting_module.list = mock_handler
-        
-        try:
-            cli.main(['meeting', 'list'])
-        except (SystemExit, AttributeError):
-            pass
-    
-    @patch('src.ascend.cli.plan')
-    def test_main_three_word_command_routing(self, mock_plan_module):
+        cli.main(['meeting', 'list'])
+
+        expected = cli._build_parser().parse_args(['meeting-list'])
+        mock_handler.assert_called_once_with(expected)
+
+    @patch('ascend.commands.plan.cmd_plan_goal_create')
+    def test_main_three_word_command_routing(self, mock_handler):
         """Integration: test 3-word command routing."""
-        # Mock nested structure for plan.goal.create
-        mock_goal = Mock()
-        mock_handler = Mock()
-        mock_goal.create = mock_handler
-        mock_plan_module.goal = mock_goal
-        
-        try:
-            cli.main(['plan', 'goal', 'create'])
-        except (SystemExit, AttributeError):
-            pass
+        cli.main(['plan', 'goal', 'create', 'Test goal'])
+
+        expected = cli._build_parser().parse_args(['plan-goal-create', 'Test goal'])
+        mock_handler.assert_called_once_with(expected)
 
 
 class TestIntegration:
     """Integration tests for the full CLI pipeline."""
     
-    def test_full_pipeline_roster_list(self):
+    @patch('ascend.commands.roster.cmd_roster_list')
+    def test_full_pipeline_roster_list(self, mock_handler):
         """Integration: complete pipeline from argv to handler dispatch for roster list."""
-        with patch('src.ascend.cli.roster') as mock_roster:
-            mock_handler = Mock()
-            mock_roster.list = mock_handler
-            
-            try:
-                cli.main(['roster', 'list', '--json'])
-            except (SystemExit, AttributeError):
-                pass
-    
-    def test_full_pipeline_plan_goal_create(self):
+        cli.main(['roster', 'list', '--json'])
+
+        expected = cli._build_parser().parse_args(['roster-list', '--json'])
+        mock_handler.assert_called_once_with(expected)
+
+    @patch('ascend.commands.plan.cmd_plan_goal_create')
+    def test_full_pipeline_plan_goal_create(self, mock_handler):
         """Integration: complete pipeline for 3-word command."""
-        with patch('src.ascend.cli.plan') as mock_plan:
-            mock_goal = Mock()
-            mock_handler = Mock()
-            mock_goal.create = mock_handler
-            mock_plan.goal = mock_goal
-            
-            try:
-                cli.main(['plan', 'goal', 'create', '--name', 'test'])
-            except (SystemExit, AttributeError):
-                pass
-    
+        cli.main(['plan', 'goal', 'create', 'Test goal', '--target', '5'])
+
+        expected = cli._build_parser().parse_args(['plan-goal-create', 'Test goal', '--target', '5'])
+        mock_handler.assert_called_once_with(expected)
+
     def test_parser_rewrite_consistency(self):
         """Integration: verify parser can parse all rewritten commands."""
         parser = cli._build_parser()
@@ -601,13 +551,11 @@ class TestIntegration:
         # Should display some version information
         assert len(version_text) > 0
     
-    @patch('src.ascend.cli.tui')
-    def test_tui_command_integration(self, mock_tui_module):
-        """Integration: test TUI command if it exists."""
-        mock_handler = Mock()
-        mock_tui_module.run = mock_handler
-        
-        try:
+    def test_tui_command_integration(self):
+        """Integration: launch the TUI without starting an interactive session."""
+        mock_app = Mock()
+        with patch.dict(sys.modules, {'ascend.tui.app': SimpleNamespace(AscendApp=mock_app)}):
             cli.main(['tui'])
-        except (SystemExit, AttributeError):
-            pass
+
+        mock_app.assert_called_once_with()
+        mock_app.return_value.run.assert_called_once_with()
