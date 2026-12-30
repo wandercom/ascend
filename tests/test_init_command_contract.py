@@ -14,7 +14,8 @@ from ascend.commands import init
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
-    home = tmp_path / "workspace"
+    # Diagnostic paths deliberately contain the stale source's name.
+    home = tmp_path / "slack-workspace"
     paths = {
         "ASCEND_HOME": home,
         "CONFIG_PATH": home / "config.yaml",
@@ -91,8 +92,7 @@ def test_doctor_warns_only_for_stale_sync(diagnostic_workspace, capsys):
     output = capsys.readouterr().out
     assert "[-] github: never synced" in output
     assert "[+] linear: 2025-01-04T10:00:00+00:00 (2h old)" in output
-    stale_row = next(line for line in output.splitlines() if "slack" in line)
-    assert "[!]" in stale_row
+    stale_row, = (line for line in output.splitlines() if line.lstrip().startswith("[!] slack:"))
     assert "2025-01-01T12:00:00+00:00" in stale_row
     assert re.search(r"\bstale\b", stale_row)
     assert re.search(r"\b72h old\b", stale_row)
