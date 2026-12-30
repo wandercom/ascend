@@ -1,5 +1,5 @@
 """
-Contract tests for src_ascend_audit module.
+Contract tests for ascend.audit module.
 
 This test suite verifies the audit logging functionality according to the contract.
 Tests are isolated using tmp_path fixtures and mock ascend.config to redirect
@@ -12,11 +12,11 @@ import os
 import stat
 from pathlib import Path
 from datetime import datetime
-from unittest.mock import Mock, patch, mock_open, MagicMock
+from unittest.mock import patch, mock_open, MagicMock
 from typing import Any
 
 # Import the module under test
-from src.ascend.audit import _audit_path, log_operation, read_audit
+from ascend.audit import _audit_path, log_operation, read_audit
 
 
 @pytest.fixture
@@ -24,11 +24,7 @@ def mock_history_dir(tmp_path, monkeypatch):
     """Fixture to mock HISTORY_DIR from ascend.config with a tmp_path."""
     history_dir = tmp_path / "history"
     
-    # Mock the ascend.config module
-    mock_config = Mock()
-    mock_config.HISTORY_DIR = history_dir
-    
-    monkeypatch.setattr("src_ascend_audit.config", mock_config)
+    monkeypatch.setattr("ascend.audit.HISTORY_DIR", history_dir)
     
     return history_dir
 
@@ -82,7 +78,7 @@ class TestLogOperation:
         result = "success"
         error = "none"
         
-        log_operation(command, args, result, error)
+        log_operation(command, args=args, result=result, error=error)
         
         audit_file = mock_history_dir / "audit.jsonl"
         
@@ -117,7 +113,7 @@ class TestLogOperation:
         """Test log_operation with only required command parameter."""
         command = "minimal_command"
         
-        log_operation(command, None, None, None)
+        log_operation(command, args=None, result=None, error=None)
         
         audit_file = mock_history_dir / "audit.jsonl"
         
@@ -151,7 +147,7 @@ class TestLogOperation:
         # Ensure parent directory doesn't exist
         assert not mock_history_dir.exists()
         
-        log_operation(command, None, None, None)
+        log_operation(command, args=None, result=None, error=None)
         
         audit_file = mock_history_dir / "audit.jsonl"
         
@@ -165,7 +161,7 @@ class TestLogOperation:
         """Test log_operation with empty strings for optional parameters."""
         command = "test"
         
-        log_operation(command, {}, "", "")
+        log_operation(command, args={}, result="", error="")
         
         audit_file = mock_history_dir / "audit.jsonl"
         
@@ -187,7 +183,7 @@ class TestLogOperation:
         command = "complex_command"
         args = {"nested": {"key": [1, 2, 3]}, "another": "value"}
         
-        log_operation(command, args, None, None)
+        log_operation(command, args=args, result=None, error=None)
         
         audit_file = mock_history_dir / "audit.jsonl"
         
@@ -212,7 +208,7 @@ class TestLogOperation:
         try:
             # PermissionError is raised
             with pytest.raises(PermissionError):
-                log_operation(command, None, None, None)
+                log_operation(command, args=None, result=None, error=None)
         finally:
             # Restore permissions for cleanup
             os.chmod(mock_history_dir, stat.S_IRWXU)
@@ -226,13 +222,13 @@ class TestLogOperation:
             def __str__(self):
                 raise TypeError("Cannot convert to string")
         
-        # Mock json.dump to raise TypeError
-        with patch('src_ascend_audit.json.dump') as mock_dump:
+        # Mock json.dumps to raise TypeError
+        with patch('ascend.audit.json.dumps') as mock_dump:
             mock_dump.side_effect = TypeError("Object not serializable")
             
             # TypeError is raised for non-serializable objects
             with pytest.raises(TypeError):
-                log_operation(command, {"obj": NonSerializable()}, None, None)
+                log_operation(command, args={"obj": NonSerializable()}, result=None, error=None)
     
     def test_log_operation_partial_optional_params(self, mock_history_dir):
         """Test log_operation with some optional parameters (only args and result)."""
@@ -240,7 +236,7 @@ class TestLogOperation:
         args = {"key": "value"}
         result = "success"
         
-        log_operation(command, args, result, None)
+        log_operation(command, args=args, result=result, error=None)
         
         audit_file = mock_history_dir / "audit.jsonl"
         
@@ -385,7 +381,7 @@ class TestInvariants:
         audit_file = mock_history_dir / "audit.jsonl"
         
         # Log first operation
-        log_operation("cmd1", None, None, None)
+        log_operation("cmd1", args=None, result=None, error=None)
         
         # Get file size after first operation
         size1 = audit_file.stat().st_size
@@ -395,7 +391,7 @@ class TestInvariants:
             first_content = f.read()
         
         # Log second operation
-        log_operation("cmd2", None, None, None)
+        log_operation("cmd2", args=None, result=None, error=None)
         
         # File grows with each operation
         size2 = audit_file.stat().st_size
@@ -417,7 +413,7 @@ class TestInvariants:
         """Test that each audit entry contains UTC ISO-formatted timestamp."""
         command = "test_command"
         
-        log_operation(command, None, None, None)
+        log_operation(command, args=None, result=None, error=None)
         
         audit_file = mock_history_dir / "audit.jsonl"
         
@@ -439,7 +435,7 @@ class TestInvariants:
         """Test that each audit entry contains a command field."""
         command = "test_command"
         
-        log_operation(command, None, None, None)
+        log_operation(command, args=None, result=None, error=None)
         
         audit_file = mock_history_dir / "audit.jsonl"
         
@@ -453,9 +449,9 @@ class TestInvariants:
     
     def test_invariant_valid_json_lines(self, mock_history_dir):
         """Test that each line in audit.jsonl is valid JSON followed by newline."""
-        log_operation("cmd1", None, None, None)
-        log_operation("cmd2", {"arg": "value"}, None, None)
-        log_operation("cmd3", None, "result", "error")
+        log_operation("cmd1", args=None, result=None, error=None)
+        log_operation("cmd2", args={"arg": "value"}, result=None, error=None)
+        log_operation("cmd3", args=None, result="result", error="error")
         
         audit_file = mock_history_dir / "audit.jsonl"
         

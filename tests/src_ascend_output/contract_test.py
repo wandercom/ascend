@@ -1,5 +1,5 @@
 """
-Contract tests for src_ascend_output module.
+Contract tests for ascend.output module.
 
 Tests verify behavior at boundaries, not internals. Cover happy paths, 
 edge cases, error cases, and invariants. Mock dependencies.
@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch, MagicMock, call
 from subprocess import TimeoutExpired
 
 # Import the component under test
-from src.ascend.output import (
+from ascend.output import (
     _colorize,
     print_report,
     print_json,
@@ -536,7 +536,7 @@ class TestRenderOutput:
         """Verify render_output attempts clipboard copy when copy is True."""
         data = {"test": "data"}
         
-        with patch('src_ascend_output.copy_to_clipboard', return_value=True) as mock_copy:
+        with patch('ascend.output.copy_to_clipboard', return_value=True) as mock_copy:
             render_output(data, json_mode=True, copy=True)
         
         captured = capsys.readouterr()
@@ -547,7 +547,7 @@ class TestRenderOutput:
         """Verify render_output handles clipboard copy failure gracefully."""
         data = {"test": "data"}
         
-        with patch('src_ascend_output.copy_to_clipboard', return_value=False):
+        with patch('ascend.output.copy_to_clipboard', return_value=False):
             # Should not raise exception
             render_output(data, json_mode=True, copy=True)
         
@@ -564,7 +564,7 @@ class TestInvariants:
     
     def test_invariant_ansi_codes_constants(self):
         """Verify ANSI color code constants are defined."""
-        import src_ascend_output as module
+        import ascend.output as module
         
         # Check that ANSI constants exist
         assert hasattr(module, '_RESET') or '_RESET' in dir(module) or \
