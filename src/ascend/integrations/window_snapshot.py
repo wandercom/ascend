@@ -20,8 +20,8 @@ from ascend.integrations import github_metrics, linear_window
 from ascend.integrations.github_window import GithubRead
 from ascend.integrations.linear_window import LinearRead
 from ascend.snapshot_days import merge_metrics, score_of
-from ascend.sync_state import covered_spans
-from ascend.sync_windows import Window, uncovered_slices
+from ascend.sync_state import covered_spans, covered_spans_for_write
+from ascend.sync_windows import Window, subtract, uncovered_slices
 from ascend.worktime import iso_utc, local_date
 
 _NO_LINEAR = {
@@ -80,7 +80,15 @@ def store_window(
         availability = {
             "github": "observed" if handle else "skipped", "linear": linear_state,
         }
-        covered = covered_spans(conn, member["id"], zone, lookback_hours, since=window.since)
+        # Fully covered repeats need no write lock. If there is a gap, another
+        # writer may fill it before we acquire the lock, so check again under it.
+        covered = [] if conn.in_transaction else covered_spans(
+            conn, member["id"], zone, lookback_hours, since=window.since,
+        )
+        if subtract(window, covered):
+            covered = covered_spans_for_write(
+                conn, member["id"], zone, lookback_hours, since=window.since,
+            )
         rows: list[dict[str, Any]] = []
         for piece in uncovered_slices(window, covered, zone):
             span = piece.window
