@@ -534,13 +534,18 @@ def _match_handle(
     name: str, email: str, handles: set[str], email_to_handle: dict[str, str]
 ) -> str | None:
     """Resolve a commit (name, email) to a roster GitHub handle, or None."""
-    handle = email_to_handle.get((email or "").lower())
+    email = (email or "").lower()
+    handle = email_to_handle.get(email)
     if handle:
         return handle
+    name = (name or "").lower()
+    matches = []
     for h in handles:
-        if h.lower() in (name or "").lower() or h.lower() in (email or "").lower():
-            return h
-    return None
+        key = h.lower()
+        if key in name or key in email:
+            # Exact names win, then longer substrings. Break ties consistently.
+            matches.append((key != name, -len(key), key, h))
+    return min(matches)[-1] if matches else None
 
 
 def _parse_commit_records(stdout: str) -> list[dict[str, Any]]:
