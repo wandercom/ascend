@@ -1,7 +1,6 @@
 """Check that milestone updates preserve the goal listing's columns."""
 
 import random
-import re
 
 import pytest
 
@@ -10,8 +9,19 @@ from ascend.output import format_table
 
 def decode_row(line: str) -> list[str]:
     assert line.startswith("|") and line.endswith("|")
-    cells = re.split(r"(?<!\\)\|", line[1:-1])
-    return [cell.strip().replace(r"\|", "|") for cell in cells]
+    cells = []
+    cell = []
+    chars = iter(line[1:-1])
+    for char in chars:
+        if char == "\\":
+            cell.append(next(chars))
+        elif char == "|":
+            cells.append("".join(cell).strip())
+            cell = []
+        else:
+            cell.append(char)
+    cells.append("".join(cell).strip())
+    return cells
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -41,3 +51,6 @@ def test_schedule_table(seed):
     check_listing()
     rows[0][3] = "Saturn rings | 2030-09-13"
     check_listing()
+    for count in (1, 2, 3):
+        rows[0][3] = "Saturn rings " + "\\" * count + "| 2030-09-13"
+        check_listing()

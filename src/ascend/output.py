@@ -86,9 +86,13 @@ def format_table(headers: list[str], rows: list[list[str]]) -> str:
     if not rows:
         return "No data."
 
+    def escape_cell(value: str) -> str:
+        # Escape literal backslashes first so each pipe keeps its own escape.
+        return value.replace("\\", "\\\\").replace("|", r"\|")
+
     # Measure the escaped Markdown so the padded columns stay aligned.
-    headers = [header.replace("|", r"\|") for header in headers]
-    rows = [[str(cell).replace("|", r"\|") for cell in row] for row in rows]
+    headers = [escape_cell(header) for header in headers]
+    rows = [[escape_cell(str(cell)) for cell in row] for row in rows]
 
     widths = [len(h) for h in headers]
     for row in rows:
