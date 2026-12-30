@@ -172,7 +172,7 @@ class Model:
             return
         if action == "race":
             # Different fields must survive either commit order.
-            start = Barrier(2, timeout=5)
+            start = Barrier(2)
 
             def write(options):
                 start.wait()
@@ -277,6 +277,19 @@ def test_retry_across_year_boundary(model):
 
 def test_concurrent_completion_and_progress(model):
     model.act("race", 0)
+    model.check()
+
+
+def test_concurrent_updates_after_worker_delay(model):
+    factory = Barrier
+
+    def delayed_barrier(parties, timeout=None):
+        # Simulate five seconds consumed before the second worker arrives.
+        remaining = None if timeout is None else max(0, timeout - 5)
+        return factory(parties, timeout=remaining)
+
+    with patch(f"{__name__}.Barrier", delayed_barrier):
+        model.act("race", 0)
     model.check()
 
 
