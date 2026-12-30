@@ -551,11 +551,21 @@ class TestIntegration:
         # Should display some version information
         assert len(version_text) > 0
     
-    def test_tui_command_integration(self):
+    def test_tui_command_integration(self, monkeypatch):
         """Integration: launch the TUI without starting an interactive session."""
+        import ascend.config
+
+        # Exercise a cold import even if another test loaded config first.
+        monkeypatch.delattr(ascend, 'config')
+        monkeypatch.delitem(sys.modules, 'ascend.config')
         mock_app = Mock()
-        with patch.dict(sys.modules, {'ascend.tui.app': SimpleNamespace(AscendApp=mock_app)}):
+        with monkeypatch.context() as stub:
+            stub.setitem(sys.modules, 'ascend.tui.app', SimpleNamespace(AscendApp=mock_app))
             cli.main(['tui'])
+            config_error = sys.modules['ascend.config'].ConfigError
 
         mock_app.assert_called_once_with()
         mock_app.return_value.run.assert_called_once_with()
+        from ascend.config import ConfigError
+
+        assert ConfigError is config_error

@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -36,8 +37,7 @@ def day_defaults(invariants):
             continue
         for clause in re.split(r"[;.\n]", line):
             tokens = re.findall(r"\b(?:\d+|[a-z]+(?:-[a-z]+)+)\b", clause.lower())
-            tokens = [t for t in tokens if t in DAYS or t.isdigit()]
-            if not tokens:
+            if not any(token.isdigit() for token in tokens):
                 continue
             if not tokens[0].isdigit():
                 tokens.reverse()
@@ -67,12 +67,16 @@ def test_published_day_windows(lines):
         assert commit in text
 
 
-def day_actions():
+def parser_commands():
     parser = cli._build_parser()
     commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    return commands.choices
+
+
+def day_actions():
     return {
         name: action
-        for name, subparser in commands.choices.items()
+        for name, subparser in parser_commands().items()
         for action in subparser._actions
         if action.dest == "days"
     }
@@ -80,6 +84,14 @@ def day_actions():
 
 def test_every_days_destination_has_a_contract():
     assert day_actions().keys() == DAYS.keys()
+    assert day_defaults(SPEC["invariants"]).keys() == day_actions().keys()
+
+
+def test_stale_entry_is_visible():
+    assert day_defaults(["--days defaults to 30 for report-team, report-stale."]) == {
+        "report-team": 30,
+        "report-stale": 30,
+    }
 
 
 @pytest.mark.parametrize("command", DAYS)
@@ -93,10 +105,17 @@ def test_days_default(command):
 
 
 @pytest.mark.parametrize("command", DAYS)
-def test_days_help(command):
+def test_days_help(command, capsys):
     action = day_actions()[command]
     assert "--days" in action.option_strings
     assert re.findall(r"default:\s*(\d+)\b", action.help, re.I) == [str(DAYS[command])]
+    with pytest.raises(SystemExit) as result:
+        cli.main([command, "--help"])
+    assert result.value.code == 0
+    output = capsys.readouterr().out
+    assert re.findall(r"^\s*--days\s+\S+.*?default:\s*(\d+)\b", output, re.I | re.M) == [
+        str(DAYS[command])
+    ]
 
 
 HANDLERS = {
@@ -149,11 +168,27 @@ ARGUMENTS = {
 }
 
 
+def test_parser_commands_match_handlers():
+    assert parser_commands().keys() == HANDLERS.keys() | {"tui"}
+
+
+@contextmanager
+def only_handler(command, monkeypatch):
+    app = Mock()
+    monkeypatch.setitem(sys.modules, "ascend.tui.app", SimpleNamespace(AscendApp=app))
+    with ExitStack() as stack:
+        handlers = {name: stack.enter_context(patch(path)) for name, path in HANDLERS.items()}
+        handlers["tui"] = app
+        yield handlers.pop(command)
+        for other in handlers.values():
+            other.assert_not_called()
+
+
 @pytest.mark.parametrize("command", HANDLERS)
-def test_command_handler(command):
+def test_command_handler(command, monkeypatch):
     argv = [command, *ARGUMENTS.get(command, [])]
     expected = cli._build_parser().parse_args(argv)
-    with patch(HANDLERS[command]) as handler:
+    with only_handler(command, monkeypatch) as handler:
         cli.main(argv)
     handler.assert_called_once_with(expected)
 
@@ -174,9 +209,9 @@ def test_command_handler(command):
         for name in DAYS
     ],
 )
-def test_command_spelling(command, spelling, extra):
+def test_command_spelling(command, spelling, extra, monkeypatch):
     expected = cli._build_parser().parse_args([command, *extra])
-    with patch(HANDLERS[command]) as handler:
+    with only_handler(command, monkeypatch) as handler:
         cli.main([*spelling.split(), *extra])
     handler.assert_called_once_with(expected)
 
@@ -184,14 +219,13 @@ def test_command_spelling(command, spelling, extra):
 def test_main_uses_sys_argv(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["ascend", "roster", "list"])
     expected = cli._build_parser().parse_args(["roster-list"])
-    with patch(HANDLERS["roster-list"]) as handler:
+    with only_handler("roster-list", monkeypatch) as handler:
         cli.main(None)
     handler.assert_called_once_with(expected)
 
 
 def test_tui(monkeypatch):
-    app = Mock()
-    monkeypatch.setitem(sys.modules, "ascend.tui.app", SimpleNamespace(AscendApp=app))
-    cli.main(["tui"])
+    with only_handler("tui", monkeypatch) as app:
+        cli.main(["tui"])
     app.assert_called_once_with()
     app.return_value.run.assert_called_once_with()
