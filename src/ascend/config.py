@@ -38,11 +38,11 @@ _DEFAULTS = {
     "git_workers": GIT_WORKERS,
 }
 # Settings that must be a whole number of at least 1.
-_WHOLE_FROM_ONE = ("git_log_timeout_seconds", "git_workers")
+_WHOLE_FROM_ONE = ("default_lookback_hours", "git_log_timeout_seconds", "git_workers")
 
 
 class ConfigError(ValueError):
-    """A git setting (see ``_WHOLE_FROM_ONE``) with a value that cannot be used."""
+    """A setting (see ``_WHOLE_FROM_ONE``) with a value that cannot be used."""
 
 
 class AscendConfig(BaseModel):
@@ -51,7 +51,9 @@ class AscendConfig(BaseModel):
     config_dir: str = _DEFAULTS["config_dir"]
     anthropic_api_key_env: str = "ASCEND_ANTHROPIC_API_KEY"
     model: str = _DEFAULTS["model"]
-    default_lookback_hours: int = _DEFAULTS["default_lookback_hours"]
+    default_lookback_hours: int = Field(
+        default=_DEFAULTS["default_lookback_hours"], ge=1, strict=True,
+    )
     linear_team_id: str = _DEFAULTS["linear_team_id"]
     linear_api_key_env: str = "LINEAR_API_KEY"
     linear_team_ids: list[str] = []
@@ -80,7 +82,7 @@ def _stored(path: Path) -> dict:
 
 
 def _checked(data: dict, path: Path) -> AscendConfig:
-    """Build the config; a bad git setting is a one-line ConfigError.
+    """Build the config; report out-of-range integers in one line.
 
     Any other key that fails validation raises as it always has.
     """
@@ -91,6 +93,9 @@ def _checked(data: dict, path: Path) -> AscendConfig:
         if not bad:
             raise
         key = bad[0]["loc"][0]
+        # Keep the original validation error for non-integer lookback values.
+        if key == "default_lookback_hours" and bad[0]["type"] != "greater_than_equal":
+            raise
         raise ConfigError(
             f"config key {key} must be a whole number of 1 or more, got "
             f"{bad[0].get('input')!r}; fix it with `ascend config set {key} N` "
