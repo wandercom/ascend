@@ -12,7 +12,7 @@ import os
 import stat
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
-from src.ascend.db import *
+from ascend.db import SCHEMA_VERSION, check_db, get_connection, init_db
 
 
 # ============================================================================
@@ -133,7 +133,7 @@ def test_get_connection_with_mock_connection_error():
 # ============================================================================
 
 def test_init_db_happy_path(temp_db_path):
-    """Test init_db creates database with schema version 2 and all tables."""
+    """Test init_db creates database with the current schema version."""
     conn = init_db(temp_db_path)
     
     # Verify database file exists
@@ -144,9 +144,9 @@ def test_init_db_happy_path(temp_db_path):
     
     # Verify schema version
     cursor = conn.cursor()
-    cursor.execute("SELECT version FROM schema_version")
+    cursor.execute("SELECT MAX(version) FROM schema_version")
     version = cursor.fetchone()[0]
-    assert version == 2
+    assert version == SCHEMA_VERSION
     
     # Verify connection is open and configured
     assert isinstance(conn, sqlite3.Connection)
@@ -179,25 +179,25 @@ def test_init_db_idempotent(temp_db_path):
     # First initialization
     conn1 = init_db(temp_db_path)
     cursor1 = conn1.cursor()
-    cursor1.execute("SELECT version FROM schema_version")
+    cursor1.execute("SELECT MAX(version) FROM schema_version")
     version1 = cursor1.fetchone()[0]
     conn1.close()
     
     # Second initialization
     conn2 = init_db(temp_db_path)
     cursor2 = conn2.cursor()
-    cursor2.execute("SELECT version FROM schema_version")
+    cursor2.execute("SELECT MAX(version) FROM schema_version")
     version2 = cursor2.fetchone()[0]
     
-    assert version1 == 2
-    assert version2 == 2
+    assert version1 == SCHEMA_VERSION
+    assert version2 == SCHEMA_VERSION
     assert isinstance(conn2, sqlite3.Connection)
     
     conn2.close()
 
 
 def test_init_db_schema_upgrade(tmp_path):
-    """Test init_db upgrades schema from version 0 or 1 to version 2."""
+    """Test init_db upgrades schema from version 1 to the current version."""
     db_path = tmp_path / "upgrade.db"
     
     # Create database with old schema (version 1)
@@ -210,11 +210,20 @@ def test_init_db_schema_upgrade(tmp_path):
     # Run init_db to upgrade
     conn = init_db(db_path)
     cursor = conn.cursor()
-    cursor.execute("SELECT version FROM schema_version")
+    cursor.execute("SELECT MAX(version) FROM schema_version")
     version = cursor.fetchone()[0]
     
-    assert version == 2
+    assert version == SCHEMA_VERSION
     
+    cursor.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    tables = {row[0] for row in cursor.fetchall()}
+    assert {
+        'schema_version', 'teams', 'members', 'member_flags', 'team_members',
+        'meetings', 'meetings_fts', 'meeting_items', 'goals', 'performance_snapshots',
+        'sync_watermarks', 'coaching_entries', 'schedules', 'flags', 'investigations',
+        'consequential_actions',
+    } <= tables
+
     conn.close()
 
 
@@ -252,7 +261,7 @@ def test_check_db_happy_path(initialized_db):
     
     assert isinstance(result, dict)
     assert result['ok'] is True
-    assert result['version'] == 2
+    assert result['version'] == SCHEMA_VERSION
     assert 'tables' in result
     assert isinstance(result['tables'], dict)
     
@@ -324,14 +333,14 @@ def test_check_db_with_tables_and_data(initialized_db):
 # ============================================================================
 
 def test_invariant_schema_version_constant(temp_db_path):
-    """Verify SCHEMA_VERSION constant is 2."""
+    """Verify the stored version matches SCHEMA_VERSION."""
     conn = init_db(temp_db_path)
     
     cursor = conn.cursor()
-    cursor.execute("SELECT version FROM schema_version")
+    cursor.execute("SELECT MAX(version) FROM schema_version")
     version = cursor.fetchone()[0]
     
-    assert version == 2
+    assert version == SCHEMA_VERSION
     
     conn.close()
 
@@ -401,7 +410,7 @@ def test_integration_init_connect_check(temp_db_path):
     # Step 3: Check database health
     result = check_db(temp_db_path)
     assert result['ok'] is True
-    assert result['version'] == 2
+    assert result['version'] == SCHEMA_VERSION
     assert 'tables' in result
     
     # Verify all invariants maintained
@@ -438,9 +447,9 @@ def test_edge_case_special_chars_in_path(tmp_path):
     assert special_path.exists()
     
     cursor = conn.cursor()
-    cursor.execute("SELECT version FROM schema_version")
+    cursor.execute("SELECT MAX(version) FROM schema_version")
     version = cursor.fetchone()[0]
-    assert version == 2
+    assert version == SCHEMA_VERSION
     
     conn.close()
     
@@ -453,18 +462,18 @@ def test_edge_case_concurrent_init(temp_db_path):
     """Test multiple init_db calls in sequence (simulating concurrent access)."""
     conn1 = init_db(temp_db_path)
     cursor1 = conn1.cursor()
-    cursor1.execute("SELECT version FROM schema_version")
+    cursor1.execute("SELECT MAX(version) FROM schema_version")
     v1 = cursor1.fetchone()[0]
     conn1.close()
     
     conn2 = init_db(temp_db_path)
     cursor2 = conn2.cursor()
-    cursor2.execute("SELECT version FROM schema_version")
+    cursor2.execute("SELECT MAX(version) FROM schema_version")
     v2 = cursor2.fetchone()[0]
     conn2.close()
     
-    assert v1 == 2
-    assert v2 == 2
+    assert v1 == SCHEMA_VERSION
+    assert v2 == SCHEMA_VERSION
 
 
 def test_edge_case_path_as_string_convertible(tmp_path):
@@ -520,9 +529,9 @@ def test_init_db_commits_changes(temp_db_path):
     # Open a new connection and verify schema exists
     new_conn = sqlite3.connect(str(temp_db_path))
     cursor = new_conn.cursor()
-    cursor.execute("SELECT version FROM schema_version")
+    cursor.execute("SELECT MAX(version) FROM schema_version")
     version = cursor.fetchone()[0]
-    assert version == 2
+    assert version == SCHEMA_VERSION
     new_conn.close()
 
 
