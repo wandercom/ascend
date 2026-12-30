@@ -372,27 +372,43 @@ def _import_csv(path: Path, conn: sqlite3.Connection) -> tuple[int, int]:
         reader = csv.reader(f)
         for row in reader:
             if len(row) < 4:
+                skipped += 1
                 continue
             name, email_full, slack, github = row[0].strip(), row[1].strip(), row[2].strip(), row[3].strip()
 
             if not name:
+                skipped += 1
                 continue
 
             # Extract email from "Name <email>" format
             email_match = re.search(r"<(.+?)>", email_full)
-            email = email_match.group(1) if email_match else email_full
+            email = email_match.group(1).strip() if email_match else email_full
 
             # Clean slack handle
             slack = slack.lstrip("@")
 
-            existing = None
-            if github:
-                existing = conn.execute("SELECT id FROM members WHERE github = ?", (github,)).fetchone()
-            elif email:
-                existing = conn.execute("SELECT id FROM members WHERE email = ?", (email,)).fetchone()
-            if existing:
+            if github and conn.execute(
+                "SELECT id FROM members WHERE github = ? COLLATE NOCASE", (github,)
+            ).fetchone():
                 skipped += 1
                 continue
+
+            if email:
+                matches = conn.execute(
+                    "SELECT id, github FROM members WHERE email = ? COLLATE NOCASE LIMIT 2",
+                    (email,),
+                ).fetchall()
+                if matches:
+                    # A shared address is not enough to choose which member to update.
+                    if github and len(matches) == 1 and not matches[0]["github"]:
+                        conn.execute(
+                            "UPDATE members SET github = ?, updated_at = datetime('now') WHERE id = ?",
+                            (github, matches[0]["id"]),
+                        )
+                        imported += 1
+                    else:
+                        skipped += 1
+                    continue
 
             conn.execute(
                 """INSERT INTO members (name, email, github, slack, status)

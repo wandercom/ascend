@@ -250,13 +250,14 @@ def fetch_all_github(
     # the GitHub handle.
     email_to_handle: dict[str, str] = {}
     for m in members:
-        gh = m.get("github")
-        if not gh:
-            continue
+        # Keep unresolved addresses so they cannot fall through to another
+        # member's handle via the author name or email local part.
+        gh = m.get("github") or ""
         for key in ("email", "personal_email"):
-            addr = m.get(key)
+            addr = (m.get(key) or "").strip().lower()
             if addr:
-                email_to_handle[addr.lower()] = gh
+                if email_to_handle.setdefault(addr, gh) != gh:
+                    email_to_handle[addr] = ""
 
     repo_dirs = sorted(
         e for e in repos_path.iterdir()
@@ -534,18 +535,19 @@ def _match_handle(
     name: str, email: str, handles: set[str], email_to_handle: dict[str, str]
 ) -> str | None:
     """Resolve a commit (name, email) to a roster GitHub handle, or None."""
-    email = (email or "").lower()
-    handle = email_to_handle.get(email)
-    if handle:
-        return handle
-    name = (name or "").lower()
-    matches = []
-    for h in handles:
-        key = h.lower()
-        if key in name or key in email:
-            # Exact names win, then longer substrings. Break ties consistently.
-            matches.append((key != name, -len(key), key, h))
-    return min(matches)[-1] if matches else None
+    email = (email or "").strip().lower()
+    if email in email_to_handle:
+        return email_to_handle[email] or None
+    name = (name or "").strip().lower()
+    local, _, domain = email.partition("@")
+    if domain == "users.noreply.github.com":
+        local = re.sub(r"^\d+\+", "", local)
+    for candidate in (name, local):
+        if candidate:
+            match = min((h for h in handles if h.lower() == candidate), default=None)
+            if match:
+                return match
+    return None
 
 
 def _parse_commit_records(stdout: str) -> list[dict[str, Any]]:
