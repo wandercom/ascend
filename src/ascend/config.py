@@ -52,7 +52,7 @@ class AscendConfig(BaseModel):
     anthropic_api_key_env: str = "ASCEND_ANTHROPIC_API_KEY"
     model: str = _DEFAULTS["model"]
     default_lookback_hours: int = Field(
-        default=_DEFAULTS["default_lookback_hours"], ge=1, strict=True,
+        default=_DEFAULTS["default_lookback_hours"], ge=1,
     )
     linear_team_id: str = _DEFAULTS["linear_team_id"]
     linear_api_key_env: str = "LINEAR_API_KEY"
@@ -89,18 +89,19 @@ def _checked(data: dict, path: Path) -> AscendConfig:
     try:
         return AscendConfig(**data)
     except ValidationError as exc:
-        bad = [e for e in exc.errors() if e["loc"] and e["loc"][0] in _WHOLE_FROM_ONE]
-        if not bad:
-            raise
-        key = bad[0]["loc"][0]
-        # Keep the original validation error for non-integer lookback values.
-        if key == "default_lookback_hours" and bad[0]["type"] != "greater_than_equal":
-            raise
-        raise ConfigError(
-            f"config key {key} must be a whole number of 1 or more, got "
-            f"{bad[0].get('input')!r}; fix it with `ascend config set {key} N` "
-            f"or in {path}"
-        ) from exc
+        for error in exc.errors():
+            if not error["loc"] or error["loc"][0] not in _WHOLE_FROM_ONE:
+                continue
+            key = error["loc"][0]
+            # Keep the original validation error for non-integer lookback values.
+            if key == "default_lookback_hours" and error["type"] != "greater_than_equal":
+                continue
+            raise ConfigError(
+                f"config key {key} must be a whole number of 1 or more, got "
+                f"{error.get('input')!r}; fix it with `ascend config set {key} N` "
+                f"or in {path}"
+            ) from exc
+        raise
 
 
 def load_config(config_path: Optional[Path] = None) -> AscendConfig:
@@ -142,7 +143,9 @@ def set_config_value(key: str, value: str, config_path: Optional[Path] = None) -
     if isinstance(current, int):
         try:
             value = int(value)
-        except ValueError:
+        except ValueError as exc:
+            if key == "default_lookback_hours":
+                raise ValueError(f"config key {key} must be a whole number, got {value!r}") from exc
             if key not in _WHOLE_FROM_ONE:
                 raise
             # Left as text: the check below reports it in one line.
