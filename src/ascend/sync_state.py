@@ -108,6 +108,16 @@ def watermark_health(
     return health
 
 
+def covered_spans_for_write(
+    conn: sqlite3.Connection, member_id: int, zone: Optional[tzinfo],
+    lookback_hours: int, *, since: datetime,
+) -> list[Window]:
+    """Reserve the writer before reading coverage. The caller owns the commit."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    return covered_spans(conn, member_id, zone, lookback_hours, since=since)
+
+
 def covered_spans(
     conn: sqlite3.Connection, member_id: int, zone: Optional[tzinfo],
     lookback_hours: int, *, since: datetime,
