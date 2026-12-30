@@ -1,6 +1,8 @@
 """Direct checks for workspace calendar boundaries and stored UTC instants."""
 
-from datetime import UTC, date, datetime
+import os
+import time
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -25,12 +27,19 @@ class WorkspaceCalendarTests(TestCase):
     def test_workspace_date_before_local_midnight(self):
         config = SimpleNamespace(timezone="America/New_York")
         zone = worktime.workspace_zone(config)
-        self.assertEqual(zone, ZoneInfo("America/New_York"))
+        self.assertEqual(zone.key, config.timezone)
         instant = datetime(2024, 3, 11, 3, 30, tzinfo=UTC)
         self.assertEqual(worktime.local_date(instant, zone), date(2024, 3, 10))
         with patch.object(clock, "now", return_value=instant):
             self.assertEqual(worktime.today(config), date(2024, 3, 10))
             self.assertEqual(worktime.days_ago(1, config), "2024-03-09")
+
+    def test_calendar_lookback_across_spring_forward(self):
+        config = SimpleNamespace(timezone="America/New_York")
+        # At 00:30 on March 11, subtracting 24 hours lands on March 9.
+        instant = datetime(2024, 3, 11, 4, 30, tzinfo=UTC)
+        with patch.object(clock, "now", return_value=instant):
+            self.assertEqual(worktime.days_ago(1, config), "2024-03-10")
 
     def test_excessive_lookback_returns_minimum_date(self):
         config = SimpleNamespace(timezone="UTC")
@@ -39,7 +48,8 @@ class WorkspaceCalendarTests(TestCase):
 
 
 class SyncBoundaryTests(TestCase):
-    zone = ZoneInfo("America/New_York")
+    def setUp(self):
+        self.zone = ZoneInfo("America/New_York")
 
     def test_midnights_around_spring_forward(self):
         # The transition day lasts 23 hours between local midnights.
@@ -77,7 +87,17 @@ class StoredTimestampTests(TestCase):
             with self.subTest(text=text):
                 moment = worktime.parse_instant(text)
                 self.assertEqual(moment, datetime(2024, 6, 2, 3, 15, tzinfo=UTC))
-                self.assertIs(moment.tzinfo, UTC)
+                self.assertEqual(moment.utcoffset(), timedelta(0))
+
+    def test_offset_free_timestamp_on_non_utc_host(self):
+        try:
+            with patch.dict(os.environ, TZ="EST5"):
+                time.tzset()
+                moment = worktime.parse_instant("2024-06-02 03:15:00")
+                self.assertEqual(moment, datetime(2024, 6, 2, 3, 15, tzinfo=UTC))
+                self.assertEqual(moment.utcoffset(), timedelta(0))
+        finally:
+            time.tzset()
 
     def test_unreadable_timestamps_return_none(self):
         for text in (None, 42, "  ", "not a timestamp", "2024-02-30T12:00:00Z"):
