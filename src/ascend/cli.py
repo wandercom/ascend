@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 
 from ascend import __version__
@@ -12,6 +13,13 @@ _SINCE_HELP = (
     "Start the window at TIME: an ISO date (2026-12-01, start of that day in the "
     "workspace time zone) or an ISO date-time (2026-12-01T08:00:00Z). Not with --hours."
 )
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise argparse.ArgumentTypeError("expected a finite number")
+    return number
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -308,7 +316,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--type", choices=["objective", "key_result", "pip_criterion", "career_milestone"],
                    default="objective", help="Goal type")
     p.add_argument("--description", help="Goal description")
-    p.add_argument("--target", type=float, help="Target value")
+    p.add_argument("--target", type=_finite_float, help="Target value")
     p.add_argument("--json", action="store_true", help="JSON output")
 
     # -- plan goal list --
@@ -323,7 +331,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # -- plan goal update --
     p = sub.add_parser("plan-goal-update", help="Update a goal")
     p.add_argument("id", type=int, help="Goal ID")
-    p.add_argument("--value", type=float, help="New current value")
+    p.add_argument("--value", type=_finite_float, help="New current value")
     p.add_argument("--status", choices=["active", "completed", "cancelled"], help="New status")
     p.add_argument("--title", help="New title")
     p.add_argument("--json", action="store_true", help="JSON output")
