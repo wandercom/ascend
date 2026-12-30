@@ -465,6 +465,7 @@ def _rewrite_args(argv: list[str]) -> list[str]:
         if candidate3 in (
             "plan-goal-create", "plan-goal-list", "plan-goal-update",
             "plan-pip-create", "plan-pip-show",
+            "meeting-item-close",
         ):
             return [candidate3] + argv[3:]
     # Try 2-word match

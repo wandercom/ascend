@@ -170,11 +170,9 @@ def cmd_meeting_list(args: argparse.Namespace) -> None:
                WHERE 1=1"""
     params: list = []
 
-    if getattr(args, "member", None):
-        mid = _resolve_member_arg(args.member, conn)
-        if mid:
-            query += " AND m.member_id = ?"
-            params.append(mid)
+    if getattr(args, "member", None) is not None:
+        query += " AND m.member_id = ?"
+        params.append(_resolve_member_arg(args.member, conn))
 
     if getattr(args, "from_date", None):
         query += " AND m.date >= ?"
@@ -297,11 +295,9 @@ def cmd_meeting_items(args: argparse.Namespace) -> None:
         query += " AND mi.status = ?"
         params.append(status)
 
-    if getattr(args, "member", None):
-        mid = _resolve_member_arg(args.member, conn)
-        if mid:
-            query += " AND m.member_id = ?"
-            params.append(mid)
+    if getattr(args, "member", None) is not None:
+        query += " AND m.member_id = ?"
+        params.append(_resolve_member_arg(args.member, conn))
 
     query += " ORDER BY mi.created_at DESC"
     rows = conn.execute(query, params).fetchall()
@@ -330,7 +326,11 @@ def cmd_meeting_item_close(args: argparse.Namespace) -> None:
     row = conn.execute("SELECT id, content FROM meeting_items WHERE id = ?", (args.id,)).fetchone()
     if not row:
         conn.close()
-        render_output(f"Error: item {args.id} not found")
+        message = f"Error: item {args.id} not found"
+        if getattr(args, "json", False):
+            render_output({"error": message}, json_mode=True)
+        else:
+            render_output(message)
         return
 
     conn.execute("UPDATE meeting_items SET status = 'closed' WHERE id = ?", (args.id,))
