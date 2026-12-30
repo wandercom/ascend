@@ -80,13 +80,16 @@ def advance_watermark(conn: sqlite3.Connection, source: str, moment: datetime) -
     current = get_watermark(conn, source)
     if current is not None and moment <= current:
         return False
-    conn.execute(
+    # Another writer can advance after the read. Recheck the UTC ISO values
+    # in the write itself, while SQLite holds the write lock.
+    cursor = conn.execute(
         """INSERT INTO sync_watermarks (source, watermark) VALUES (?, ?)
            ON CONFLICT(source) DO UPDATE SET
-               watermark = excluded.watermark, updated_at = datetime('now')""",
+               watermark = excluded.watermark, updated_at = datetime('now')
+           WHERE excluded.watermark > sync_watermarks.watermark""",
         (source, iso_utc(moment)),
     )
-    return True
+    return cursor.rowcount == 1
 
 
 def watermark_health(
