@@ -7,12 +7,12 @@ import sqlite3
 import sys
 import unittest
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from ascend.integrations import snapshot
 from tests import test_performance_availability_independent as fixtures
 
 
@@ -53,17 +53,14 @@ class SnapshotIntegrityTests(unittest.TestCase):
             f"ascend.integrations.{ISSUES}": self.issues,
             "ascend.integrations.codestats": SimpleNamespace(test_ratio=lambda _: 0.0),
         }))
-        self.snapshot = fixtures.isolated_functions(
-            fixtures.ROOT / "integrations/snapshot.py",
-            {"take_snapshot", "take_all_snapshots", "_WEIGHTS", "_MAX_SCORE"},
-            dict(json=json, datetime=datetime, timedelta=timedelta, timezone=timezone,
-                 os=SimpleNamespace(environ={"FIXTURE_ONLY": "fixture"})),
-        )
+        self.enterContext(patch.object(snapshot, "os", SimpleNamespace(
+            environ={"FIXTURE_ONLY": "fixture"},
+        )))
 
     def take(self, activity=None, **options):
         if activity is None:
             activity = fixtures.TestFabricatedAvailability.empty()
-        return self.snapshot["take_snapshot"](
+        return snapshot.take_snapshot(
             1, "member-1", "handle-1", self.conn, self.config,
             gh_data_all={"handle-1": activity}, **options,
         )
@@ -87,6 +84,9 @@ class SnapshotIntegrityTests(unittest.TestCase):
         self.issues.fetch_member_issues.side_effect = [IssueBatch(), IssueBatch(complete=False)]
         self.assertEqual(self.stored_coverage()[ISSUES], "unavailable")
 
+        self.issues.fetch_member_issues.side_effect = [IssueBatch(complete=False), IssueBatch()]
+        self.assertEqual(self.stored_coverage()[ISSUES], "unavailable")
+
     def test_completed_issues_are_separate(self):
         self.issues.fetch_member_issues.return_value = IssueBatch("Done", "Completed", "In Progress")
         metrics = self.take()["metrics"]
@@ -102,13 +102,28 @@ class SnapshotIntegrityTests(unittest.TestCase):
             rows = reader.execute("SELECT member_id, date FROM performance_snapshots").fetchall()
         self.assertEqual(rows, [(1, "2001-02-03")])
 
+    def test_historical_day_preserves_existing_rows(self):
+        existing = [
+            (1, 1, "2001-02-02", "sync", '{"commits_count": 3}', 3),
+            (2, 1, "2001-02-03", "sync", '{"commits_count": 4}', 4),
+        ]
+        self.conn.executemany("INSERT INTO performance_snapshots VALUES (?, ?, ?, ?, ?, ?)",
+                              existing)
+        self.conn.commit()
+        self.take(date_str="2001-02-03")
+        with closing(sqlite3.connect(self.path)) as reader:
+            rows = reader.execute("SELECT * FROM performance_snapshots ORDER BY id").fetchall()
+        self.assertEqual(rows[:-1], existing)
+        self.assertEqual(rows[-1][1:3], (1, "2001-02-03"))
+
     def test_failed_batch_recovers_every_active_member(self):
         self.conn.execute(f"CREATE TABLE members (id, name, {REPOS}, email, personal_email, status)")
         self.conn.executemany(
             "INSERT INTO members VALUES (?, ?, ?, NULL, NULL, ?)",
             [(1, "member-1", "handle-1", "active"),
              (2, "member-2", "handle-2", "inactive"),
-             (3, "member-3", "handle-3", "active")],
+             (3, "member-3", "handle-3", "active"),
+             (4, "member-4", None, "active")],
         )
         batch = Mock(side_effect=RuntimeError("batch failed"))
 
@@ -118,13 +133,13 @@ class SnapshotIntegrityTests(unittest.TestCase):
 
         setattr(self.repos, f"fetch_all_{REPOS}", batch)
         setattr(self.repos, f"fetch_member_{REPOS}", individual)
-        results = self.snapshot["take_all_snapshots"](self.conn, self.config)
+        results = snapshot.take_all_snapshots(self.conn, self.config)
         batch.assert_called_once()
         self.assertCountEqual([member[REPOS] for member in batch.call_args.args[0]],
                               ["handle-1", "handle-3"])
         self.assertCountEqual(
             [(row["member_id"], row["metrics"]["commits_count"]) for row in results],
-            [(1, 1), (3, 2)],
+            [(1, 1), (3, 2), (4, 0)],
         )
 
 
