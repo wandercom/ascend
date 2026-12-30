@@ -182,6 +182,17 @@ def test_numeric_username_without_matching_id(tmp_path):
             model.check()
 
 
+@pytest.mark.parametrize("identifier", ["1", "١"])
+def test_member_id_precedes_numeric_username(tmp_path, identifier):
+    with roster_model(tmp_path) as model:
+        model.load([Record(identifier, "R1")])
+        model.check()
+        result = _capture_json(["roster", "show", identifier])
+        assert result["id"] == 1
+        assert result["github"] == "unit-0"
+        model.check()
+
+
 def test_missing_import_json(tmp_path):
     with roster_model(tmp_path) as model:
         model.step("missing", 1)

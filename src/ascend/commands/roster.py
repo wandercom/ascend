@@ -36,8 +36,9 @@ def _row_to_member(row: sqlite3.Row, conn: sqlite3.Connection) -> Member:
 
 def _resolve_member(identifier: str, conn: sqlite3.Connection) -> Optional[sqlite3.Row]:
     """Find a member by name, github, email, or id."""
-    if identifier.isdigit():
-        row = conn.execute("SELECT * FROM members WHERE id = ?", (identifier,)).fetchone()
+    if identifier.isdecimal():
+        member_id = "".join(str(int(digit)) for digit in identifier)
+        row = conn.execute("SELECT * FROM members WHERE id = ?", (member_id,)).fetchone()
         if row:
             return row
     row = conn.execute("SELECT * FROM members WHERE github = ?", (identifier,)).fetchone()
