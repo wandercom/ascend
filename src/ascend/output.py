@@ -86,12 +86,15 @@ def format_table(headers: list[str], rows: list[list[str]]) -> str:
     if not rows:
         return "No data."
 
-    # Calculate column widths
+    # Measure the escaped Markdown so the padded columns stay aligned.
+    headers = [header.replace("|", r"\|") for header in headers]
+    rows = [[str(cell).replace("|", r"\|") for cell in row] for row in rows]
+
     widths = [len(h) for h in headers]
     for row in rows:
         for i, cell in enumerate(row):
             if i < len(widths):
-                widths[i] = max(widths[i], len(str(cell)))
+                widths[i] = max(widths[i], len(cell))
 
     # Build table
     lines = []
@@ -102,7 +105,7 @@ def format_table(headers: list[str], rows: list[list[str]]) -> str:
     for row in rows:
         cells = []
         for i, w in enumerate(widths):
-            cell = str(row[i]) if i < len(row) else ""
+            cell = row[i] if i < len(row) else ""
             cells.append(cell.ljust(w))
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
