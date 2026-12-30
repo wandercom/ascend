@@ -13,9 +13,9 @@ from ascend.commands import init
 
 
 @pytest.fixture
-def workspace(tmp_path, monkeypatch):
+def workspace(tmp_path, monkeypatch, request):
     # Diagnostic paths deliberately contain the stale source's name.
-    home = tmp_path / "slack-workspace"
+    home = tmp_path / getattr(request, "param", "slack-workspace")
     paths = {
         "ASCEND_HOME": home,
         "CONFIG_PATH": home / "config.yaml",
@@ -100,14 +100,19 @@ def test_doctor_warns_only_for_stale_sync(diagnostic_workspace, capsys):
     assert "ascend sync" in output
 
 
-def test_doctor_does_not_warn_for_fresh_syncs(diagnostic_workspace, capsys):
+@pytest.mark.parametrize("workspace", ["slack-workspace", "1h old", "Warning"], indirect=True)
+def test_doctor_does_not_warn_for_fresh_syncs(workspace, diagnostic_workspace, capsys):
+    sources = ("github", "linear", "slack", "snapshots")
     with closing(db.get_connection(config.DB_PATH)) as conn:
-        for source in ("github", "linear", "slack", "snapshots"):
+        for source in sources:
             sync_state.advance_watermark(conn, source, clock.now() - timedelta(hours=1))
         conn.commit()
 
     init.cmd_doctor(Namespace(json=False))
-    output = capsys.readouterr().out
+    # Workspace paths can contain age or warning text anywhere in the report.
+    output = capsys.readouterr().out.replace(str(workspace), "<workspace>")
+    for source in sources:
+        assert f"[+] {source}: 2025-01-04T11:00:00+00:00 (1h old)" in output
     assert output.count("1h old") == 4
     assert "Warning" not in output
 
