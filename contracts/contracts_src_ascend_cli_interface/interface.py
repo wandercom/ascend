@@ -2,6 +2,10 @@
 #  Dependencies: argparse, sys, ascend, ascend.commands.init, ascend.commands.roster, ascend.commands.team, ascend.commands.meeting, ascend.commands.sync, ascend.commands.report, ascend.commands.plan, ascend.commands.coach, ascend.commands.schedule, ascend.tui.app
 # Command-line interface for Ascend, an AI-powered engineering management tool. Provides flat subcommand architecture for managing teams, meetings, performance reports, goals, and integrations. Supports space-separated commands (e.g., 'roster list') by rewriting them to hyphenated form (e.g., 'roster-list'). Handles argument parsing and lazy loading of command handlers.
 
+from __future__ import annotations
+
+import argparse
+
 # Module invariants:
 #   - All multi-word commands must be accessible via both space-separated and hyphenated forms
 #   - Command handlers are always lazy-loaded (imported only when command is invoked)

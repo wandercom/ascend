@@ -2,6 +2,10 @@
 #  Dependencies: pathlib, typing, yaml, pydantic
 # Two-tier configuration system for Ascend. Manages user configuration stored in ~/.ascend/config.yaml with fallback to hard-coded defaults. Provides functions to load, save, get, and set configuration values with type coercion.
 
+from __future__ import annotations
+
+from typing import Optional
+
 # Module invariants:
 #   - ASCEND_HOME is always ~/.ascend
 #   - CONFIG_PATH is always ~/.ascend/config.yaml unless overridden by parameter

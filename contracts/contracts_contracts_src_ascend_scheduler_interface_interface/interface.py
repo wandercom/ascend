@@ -2,6 +2,12 @@
 #  Dependencies: shutil, subprocess, datetime, pathlib, typing
 # Scheduler module for the Ascend CLI that handles cron expression parsing, next-run computation, and macOS launchd plist generation. Converts human-friendly schedule specifications to cron expressions, computes next scheduled run times, generates launchd configuration files, and manages loading/unloading of scheduled tasks on macOS.
 
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
 # Module invariants:
 #   - _DAY_MAP maps day names (long and short forms) to cron weekday numbers where 0=Sunday
 #   - _CRON_WEEKDAY_TO_PYTHON maps cron weekday numbers to Python weekday numbers where Python 0=Monday

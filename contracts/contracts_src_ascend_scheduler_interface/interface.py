@@ -2,6 +2,12 @@
 #  Dependencies: shutil, subprocess, datetime, pathlib, typing
 # Cron parsing, next-run computation, and launchd plist generation for scheduled task management. Converts human-friendly schedule specifications to cron expressions, computes next run times, and generates/manages macOS launchd plist files for scheduling.
 
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
 # Module invariants:
 #   - _DAY_MAP maps day names (full and abbreviated) to cron weekday values (0=Sunday)
 #   - _CRON_WEEKDAY_TO_PYTHON maps cron weekday (0=Sunday) to Python weekday (0=Monday)

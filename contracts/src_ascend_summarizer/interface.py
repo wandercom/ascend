@@ -2,6 +2,10 @@
 #  Dependencies: json, logging, os, re, enum, typing, anthropic, pydantic, ascend.audit, ascend.config
 # Meeting transcript processing using Claude API. Provides summarization, structured item extraction (action items, decisions, topics, concerns, wins), sentiment analysis, and 1:1 meeting preparation generation. All functions fail gracefully, returning None or empty collections on error.
 
+from __future__ import annotations
+
+from typing import Any, Optional
+
 # Module invariants:
 #   - _MAX_INPUT_CHARS = 100000 (constant maximum input text length)
 #   - All public functions return None or empty collections on error (no exceptions propagate)
