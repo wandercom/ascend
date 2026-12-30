@@ -1,6 +1,7 @@
 """Exercise workspace commands directly against temporary YAML and SQLite files."""
 
 import json
+import re
 from argparse import Namespace
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -38,8 +39,8 @@ def test_init_preserves_custom_workspace(workspace, capsys):
     assert config.CONFIG_PATH.is_file()
     assert json.loads(capsys.readouterr().out)["home"] == str(workspace)
 
-    config.save_config(config.AscendConfig(git_workers=3, timezone="UTC"))
-    original = config.CONFIG_PATH.read_bytes()
+    original = b'# Local preferences\ntimezone: "UTC"\ngit_workers: 3  # Leave one core free\n'
+    config.CONFIG_PATH.write_bytes(original)
     init.cmd_init(Namespace(json=True))
     assert config.CONFIG_PATH.read_bytes() == original
     assert json.loads(capsys.readouterr().out) == {
@@ -90,9 +91,25 @@ def test_doctor_warns_only_for_stale_sync(diagnostic_workspace, capsys):
     output = capsys.readouterr().out
     assert "[-] github: never synced" in output
     assert "[+] linear: 2025-01-04T10:00:00+00:00 (2h old)" in output
-    assert "[!] slack: 2025-01-01T12:00:00+00:00 — stale, 72h old" in output
+    stale_row = next(line for line in output.splitlines() if "slack" in line)
+    assert "[!]" in stale_row
+    assert "2025-01-01T12:00:00+00:00" in stale_row
+    assert re.search(r"\bstale\b", stale_row)
+    assert re.search(r"\b72h old\b", stale_row)
     assert "Warning: 1 sync watermark(s) older than 48 hours" in output
     assert "ascend sync" in output
+
+
+def test_doctor_does_not_warn_for_fresh_syncs(diagnostic_workspace, capsys):
+    with closing(db.get_connection(config.DB_PATH)) as conn:
+        for source in ("github", "linear", "slack", "snapshots"):
+            sync_state.advance_watermark(conn, source, clock.now() - timedelta(hours=1))
+        conn.commit()
+
+    init.cmd_doctor(Namespace(json=False))
+    output = capsys.readouterr().out
+    assert output.count("1h old") == 4
+    assert "Warning" not in output
 
 
 def test_config_set_returns_stored_integer(workspace, capsys):
