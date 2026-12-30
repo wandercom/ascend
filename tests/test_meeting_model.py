@@ -53,17 +53,22 @@ def workspace(tmp_path, monkeypatch):
         path = tmp_path / f"store-{seed}.db"
         monkeypatch.setattr("ascend.commands.meeting.DB_PATH", path)
         with closing(init_db(path)) as conn:
-            conn.executemany("INSERT INTO members (id, name) VALUES (?, ?)", NAMES.items())
+            stamp = "2026-01-01 00:00:00"
+            conn.executemany(
+                "INSERT INTO members (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                [(i, name, stamp, stamp) for i, name in NAMES.items()],
+            )
             for mid, owner in OWNERS.items():
                 conn.execute(
-                    "INSERT INTO meetings (id, member_id, date) VALUES (?, ?, ?)",
-                    (mid, owner, f"2026-01-0{mid}"),
+                    "INSERT INTO meetings (id, member_id, date, created_at) VALUES (?, ?, ?, ?)",
+                    (mid, owner, f"2026-01-0{mid}", stamp),
                 )
             for i in range(1, 9):
                 conn.execute(
-                    """INSERT INTO meeting_items (id, meeting_id, kind, content, status)
-                       VALUES (?, ?, 'action_item', ?, ?)""",
-                    (i, (i + 1) // 2, f"task-{i}", "closed" if i == 8 else "open"),
+                    """INSERT INTO meeting_items
+                       (id, meeting_id, kind, content, status, created_at)
+                       VALUES (?, ?, 'action_item', ?, ?, ?)""",
+                    (i, (i + 1) // 2, f"task-{i}", "closed" if i == 8 else "open", stamp),
                 )
             conn.commit()
             conn.execute("PRAGMA busy_timeout = 0")
@@ -114,7 +119,7 @@ def invoke(*args, interrupt=False):
 def close_pair(ids):
     # Both real handlers open their own connections. Keep their output separate.
     streams = threading.local()
-    ready = threading.Barrier(2, timeout=10)
+    ready = threading.Barrier(2)
 
     def close_one(i):
         streams.out = StringIO()
@@ -264,6 +269,26 @@ def test_interrupted_close(state):
 @pytest.mark.parametrize("ids", [(2, 2), (2, 7)])
 def test_concurrent_closes(state, ids):
     assert step(*state, ("pair", ids)) is None
+
+
+def test_delayed_close_worker(state):
+    class DelayedPeer(threading.Barrier):
+        def __init__(self, parties, action=None, timeout=None):
+            # Simulate the peer arriving after any configured deadline.
+            super().__init__(parties, action, None if timeout is None else 0)
+
+    assert step(*state, ("close", 3)) is None
+    with patch("threading.Barrier", DelayedPeer):
+        assert step(*state, ("pair", (2, 7))) is None
+
+
+def test_seed_timestamps(state):
+    _, model = state
+    for rows in model.values():
+        for row in rows.values():
+            assert row["created_at"] == "2026-01-01 00:00:00"
+    for member in model["members"].values():
+        assert member["updated_at"] == "2026-01-01 00:00:00"
 
 
 def test_meeting_histories(workspace):
