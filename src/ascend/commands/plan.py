@@ -213,7 +213,7 @@ def cmd_plan_goal_list(args: argparse.Namespace) -> None:
 
 # ---- Plan: Goal Update ----
 
-def cmd_plan_goal_update(args: argparse.Namespace) -> None:
+def cmd_plan_goal_update(args: argparse.Namespace) -> int | None:
     """Update a goal's value or status."""
     conn = _get_conn()
     json_mode = getattr(args, "json", False)
@@ -223,7 +223,7 @@ def cmd_plan_goal_update(args: argparse.Namespace) -> None:
     if not row:
         conn.close()
         render_output({"error": f"goal #{goal_id} not found"}, json_mode=True)
-        return
+        return 1
 
     updates = []
     params: list = []
@@ -245,9 +245,8 @@ def cmd_plan_goal_update(args: argparse.Namespace) -> None:
     updates.append("updated_at = datetime('now')")
     params.append(goal_id)
     conn.execute(f"UPDATE goals SET {', '.join(updates)} WHERE id = ?", params)
-    conn.commit()
-
     updated = dict(conn.execute("SELECT * FROM goals WHERE id = ?", (goal_id,)).fetchone())
+    conn.commit()
     conn.close()
     log_operation("plan goal update", args={"id": goal_id})
 
