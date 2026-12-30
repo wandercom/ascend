@@ -105,7 +105,9 @@ def test_days_default(command):
 
 
 @pytest.mark.parametrize("command", DAYS)
-def test_days_help(command, capsys):
+@pytest.mark.parametrize("columns", [120, 40])
+def test_days_help(command, columns, capsys, monkeypatch):
+    monkeypatch.setenv("COLUMNS", str(columns))
     action = day_actions()[command]
     assert "--days" in action.option_strings
     assert re.findall(r"default:\s*(\d+)\b", action.help, re.I) == [str(DAYS[command])]
@@ -113,6 +115,8 @@ def test_days_help(command, capsys):
         cli.main([command, "--help"])
     assert result.value.code == 0
     output = capsys.readouterr().out
+    # Join indented help continuations without merging adjacent options.
+    output = re.sub(r"\n +(?=[^\s-])", " ", output)
     assert re.findall(r"^\s*--days\s+\S+.*?default:\s*(\d+)\b", output, re.I | re.M) == [
         str(DAYS[command])
     ]
