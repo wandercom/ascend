@@ -86,7 +86,11 @@ def merge_metrics(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
         merged["bug_share"] = (merged.get("bug_issues", 0) / touched) if touched else 0.0
     elif any("bug_share" in m for m in rows):
         merged["bug_share"] = latest("bug_share")
-    if any("test_ratio" in m for m in rows):
+    if (
+        "prod_lines_added" in merged
+        or "test_lines_added" in merged
+        or any("test_ratio" in m for m in rows)
+    ):
         authored = merged.get("prod_lines_added", 0) + merged.get("test_lines_added", 0)
         merged["test_ratio"] = (
             round(merged.get("test_lines_added", 0) / authored, 3) if authored else 0.0
