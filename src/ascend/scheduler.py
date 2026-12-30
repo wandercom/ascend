@@ -216,8 +216,11 @@ def _find_ascend_path() -> str:
         return path
     # Fallback: try common locations
     for candidate in ["/usr/local/bin/ascend", str(Path.home() / ".local/bin/ascend")]:
-        if Path(candidate).exists():
-            return candidate
+        try:
+            if Path(candidate).exists():
+                return candidate
+        except PermissionError:
+            continue
     return "ascend"
 
 
