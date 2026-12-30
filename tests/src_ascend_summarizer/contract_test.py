@@ -16,7 +16,7 @@ import json
 import os
 
 # Import the component under test
-from src.ascend.summarizer import (
+from ascend.summarizer import (
     _truncate,
     _parse_json,
     get_client,
@@ -121,7 +121,7 @@ def test_truncate_unicode_characters():
 def test_invariant_max_input_chars():
     """MAX_INPUT_CHARS constant should be 100000."""
     # Access the constant from the module
-    from src.ascend.summarizer import _MAX_INPUT_CHARS
+    from ascend.summarizer import _MAX_INPUT_CHARS
     assert _MAX_INPUT_CHARS == 100000
 
 
@@ -184,7 +184,7 @@ def test_parse_json_with_backticks_only():
 def test_get_client_with_valid_api_key(mock_config):
     """Valid API key in environment should return Anthropic client."""
     with patch("os.environ.get", return_value="test_api_key_12345"):
-        with patch("src_ascend_summarizer.anthropic.Anthropic") as mock_anthropic:
+        with patch("ascend.summarizer.anthropic.Anthropic") as mock_anthropic:
             mock_client = Mock()
             mock_anthropic.return_value = mock_client
             
@@ -197,7 +197,7 @@ def test_get_client_with_valid_api_key(mock_config):
 def test_get_client_missing_api_key(mock_config):
     """Missing API key should return None and log warning."""
     with patch("os.environ.get", return_value=None):
-        with patch("src_ascend_summarizer.logger") as mock_logger:
+        with patch("ascend.summarizer.logger") as mock_logger:
             result = get_client(mock_config)
             
             assert result is None
@@ -215,8 +215,8 @@ def test_get_client_empty_api_key(mock_config):
 def test_get_client_creation_failure(mock_config):
     """Exception during client creation should return None and log error."""
     with patch("os.environ.get", return_value="test_key"):
-        with patch("src_ascend_summarizer.anthropic.Anthropic", side_effect=Exception("API error")):
-            with patch("src_ascend_summarizer.logger") as mock_logger:
+        with patch("ascend.summarizer.anthropic.Anthropic", side_effect=Exception("API error")):
+            with patch("ascend.summarizer.logger") as mock_logger:
                 result = get_client(mock_config)
                 
                 assert result is None
@@ -235,7 +235,7 @@ def test_summarize_transcript_success(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text="Summary of meeting")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = summarize_transcript(raw_text, mock_config, mock_anthropic_client)
         
         assert result is not None
@@ -256,7 +256,7 @@ def test_summarize_transcript_no_client(mock_config):
     """None client with unavailable get_client should return None."""
     raw_text = "Valid transcript"
     
-    with patch("src_ascend_summarizer.get_client", return_value=None):
+    with patch("ascend.summarizer.get_client", return_value=None):
         result = summarize_transcript(raw_text, mock_config, None)
         
         assert result is None
@@ -267,8 +267,8 @@ def test_summarize_transcript_api_error(mock_config, mock_anthropic_client):
     raw_text = "Valid transcript"
     mock_anthropic_client.messages.create.side_effect = Exception("API error")
     
-    with patch("src_ascend_summarizer.logger") as mock_logger:
-        with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.logger") as mock_logger:
+        with patch("ascend.summarizer.log_operation"):
             result = summarize_transcript(raw_text, mock_config, mock_anthropic_client)
             
             assert result is None
@@ -283,7 +283,7 @@ def test_summarize_transcript_logs_operation(mock_config, mock_anthropic_client)
     mock_response.content = [Mock(text="Summary")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation") as mock_log:
+    with patch("ascend.summarizer.log_operation") as mock_log:
         result = summarize_transcript(raw_text, mock_config, mock_anthropic_client)
         
         assert mock_log.called
@@ -294,8 +294,8 @@ def test_invariant_no_exceptions_propagate(mock_config, mock_anthropic_client):
     raw_text = "text"
     mock_anthropic_client.messages.create.side_effect = RuntimeError("Unexpected")
     
-    with patch("src_ascend_summarizer.logger"):
-        with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.logger"):
+        with patch("ascend.summarizer.log_operation"):
             # Should not raise, should return None
             result = summarize_transcript(raw_text, mock_config, mock_anthropic_client)
             
@@ -317,7 +317,7 @@ def test_extract_items_success(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text=api_response_text)]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = extract_items(raw_text, mock_config, mock_anthropic_client)
         
         assert isinstance(result, list)
@@ -341,7 +341,7 @@ def test_extract_items_all_kinds(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text=api_response_text)]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = extract_items(raw_text, mock_config, mock_anthropic_client)
         
         assert any(item["kind"] == "action_item" for item in result)
@@ -361,7 +361,7 @@ def test_extract_items_no_client(mock_config):
     """No client available should return empty list."""
     raw_text = "Valid transcript"
     
-    with patch("src_ascend_summarizer.get_client", return_value=None):
+    with patch("ascend.summarizer.get_client", return_value=None):
         result = extract_items(raw_text, mock_config, None)
         
         assert result == []
@@ -375,8 +375,8 @@ def test_extract_items_invalid_json(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text="not json")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.logger"):
-        with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.logger"):
+        with patch("ascend.summarizer.log_operation"):
             result = extract_items(raw_text, mock_config, mock_anthropic_client)
             
             assert result == []
@@ -390,8 +390,8 @@ def test_extract_items_non_list_response(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text='{"not": "a list"}')]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.logger"):
-        with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.logger"):
+        with patch("ascend.summarizer.log_operation"):
             result = extract_items(raw_text, mock_config, mock_anthropic_client)
             
             assert result == []
@@ -409,8 +409,8 @@ def test_extract_items_validation_error(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text=api_response_text)]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.logger") as mock_logger:
-        with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.logger") as mock_logger:
+        with patch("ascend.summarizer.log_operation"):
             result = extract_items(raw_text, mock_config, mock_anthropic_client)
             
             assert result == []
@@ -430,8 +430,8 @@ def test_extract_items_partial_validation_failure(mock_config, mock_anthropic_cl
     mock_response.content = [Mock(text=api_response_text)]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.logger"):
-        with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.logger"):
+        with patch("ascend.summarizer.log_operation"):
             result = extract_items(raw_text, mock_config, mock_anthropic_client)
             
             assert len(result) > 0
@@ -449,7 +449,7 @@ def test_extract_items_logs_count(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text=api_response_text)]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation") as mock_log:
+    with patch("ascend.summarizer.log_operation") as mock_log:
         result = extract_items(raw_text, mock_config, mock_anthropic_client)
         
         assert mock_log.called
@@ -467,7 +467,7 @@ def test_analyze_sentiment_success(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text="0.75")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = analyze_sentiment(raw_text, mock_config, mock_anthropic_client)
         
         assert result is not None
@@ -483,7 +483,7 @@ def test_analyze_sentiment_clamp_high(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text="1.5")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = analyze_sentiment(raw_text, mock_config, mock_anthropic_client)
         
         assert result == 1.0
@@ -497,7 +497,7 @@ def test_analyze_sentiment_clamp_low(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text="-0.3")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = analyze_sentiment(raw_text, mock_config, mock_anthropic_client)
         
         assert result == 0.0
@@ -516,7 +516,7 @@ def test_analyze_sentiment_no_client(mock_config):
     """No client available should return None."""
     raw_text = "Valid transcript"
     
-    with patch("src_ascend_summarizer.get_client", return_value=None):
+    with patch("ascend.summarizer.get_client", return_value=None):
         result = analyze_sentiment(raw_text, mock_config, None)
         
         assert result is None
@@ -530,8 +530,8 @@ def test_analyze_sentiment_unparseable_score(mock_config, mock_anthropic_client)
     mock_response.content = [Mock(text="not a number")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.logger"):
-        with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.logger"):
+        with patch("ascend.summarizer.log_operation"):
             result = analyze_sentiment(raw_text, mock_config, mock_anthropic_client)
             
             assert result is None
@@ -542,8 +542,8 @@ def test_analyze_sentiment_api_error(mock_config, mock_anthropic_client):
     raw_text = "Valid transcript"
     mock_anthropic_client.messages.create.side_effect = Exception("API error")
     
-    with patch("src_ascend_summarizer.logger"):
-        with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.logger"):
+        with patch("ascend.summarizer.log_operation"):
             result = analyze_sentiment(raw_text, mock_config, mock_anthropic_client)
             
             assert result is None
@@ -557,7 +557,7 @@ def test_analyze_sentiment_boundary_values(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text="0.0")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = analyze_sentiment(raw_text, mock_config, mock_anthropic_client)
         
         assert result == 0.0
@@ -565,7 +565,7 @@ def test_analyze_sentiment_boundary_values(mock_config, mock_anthropic_client):
     # Test 1.0 boundary
     mock_response.content = [Mock(text="1.0")]
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = analyze_sentiment(raw_text, mock_config, mock_anthropic_client)
         
         assert result == 1.0
@@ -585,7 +585,7 @@ def test_generate_prep_success(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text="Prep plan content")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = generate_prep(member_name, recent_meetings, open_items, None, mock_config, mock_anthropic_client)
         
         assert result is not None
@@ -610,10 +610,15 @@ def test_generate_prep_no_config(mock_anthropic_client):
     recent_meetings = []
     open_items = []
     
-    with patch("src_ascend_summarizer.load_config", return_value=None):
+    mock_anthropic_client.messages.create.return_value = Mock(content=[Mock(text="Test response")])
+    with patch("ascend.config.load_config", return_value=None) as load_config, patch(
+        "ascend.summarizer.log_operation"
+    ):
         result = generate_prep(member_name, recent_meetings, open_items, None, None, mock_anthropic_client)
-        
+
         assert result is None
+        load_config.assert_called_once_with()
+        mock_anthropic_client.messages.create.assert_not_called()
 
 
 def test_generate_prep_no_client(mock_config):
@@ -622,7 +627,7 @@ def test_generate_prep_no_client(mock_config):
     recent_meetings = []
     open_items = []
     
-    with patch("src_ascend_summarizer.get_client", return_value=None):
+    with patch("ascend.summarizer.get_client", return_value=None):
         result = generate_prep(member_name, recent_meetings, open_items, None, mock_config, None)
         
         assert result is None
@@ -635,8 +640,8 @@ def test_generate_prep_api_error(mock_config, mock_anthropic_client):
     open_items = []
     mock_anthropic_client.messages.create.side_effect = Exception("API error")
     
-    with patch("src_ascend_summarizer.logger"):
-        with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.logger"):
+        with patch("ascend.summarizer.log_operation"):
             result = generate_prep(member_name, recent_meetings, open_items, None, mock_config, mock_anthropic_client)
             
             assert result is None
@@ -653,7 +658,7 @@ def test_generate_prep_with_performance_data(mock_config, mock_anthropic_client)
     mock_response.content = [Mock(text="Prep plan with performance data")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = generate_prep(member_name, recent_meetings, open_items, performance_data, mock_config, mock_anthropic_client)
         
         assert result is not None
@@ -669,7 +674,7 @@ def test_generate_prep_empty_lists(mock_config, mock_anthropic_client):
     mock_response.content = [Mock(text="Minimal prep plan")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer.log_operation"):
         result = generate_prep(member_name, recent_meetings, open_items, None, mock_config, mock_anthropic_client)
         
         assert result is not None
@@ -770,8 +775,8 @@ def test_invariant_truncate_called_before_api(mock_config, mock_anthropic_client
     mock_response.content = [Mock(text="Summary")]
     mock_anthropic_client.messages.create.return_value = mock_response
     
-    with patch("src_ascend_summarizer._truncate", wraps=_truncate) as mock_truncate:
-        with patch("src_ascend_summarizer.log_operation"):
+    with patch("ascend.summarizer._truncate", wraps=_truncate) as mock_truncate:
+        with patch("ascend.summarizer.log_operation"):
             result = summarize_transcript(raw_text, mock_config, mock_anthropic_client)
             
             # Verify truncate was called
@@ -803,7 +808,7 @@ def test_invariant_sentiment_always_clamped(mock_config, mock_anthropic_client):
         mock_response.content = [Mock(text=api_value)]
         mock_anthropic_client.messages.create.return_value = mock_response
         
-        with patch("src_ascend_summarizer.log_operation"):
+        with patch("ascend.summarizer.log_operation"):
             result = analyze_sentiment("Test", mock_config, mock_anthropic_client)
             
             if result is not None:

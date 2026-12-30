@@ -2,34 +2,27 @@
 Contract tests for src_ascend_audit module.
 
 This test suite verifies the audit logging functionality according to the contract.
-Tests are isolated using tmp_path fixtures and mock ascend.config to redirect
+Tests are isolated using tmp_path fixtures and patch ascend.audit.HISTORY_DIR to redirect
 the audit path to temporary directories.
 """
 
 import pytest
 import json
-import os
-import stat
 from pathlib import Path
 from datetime import datetime
-from unittest.mock import Mock, patch, mock_open, MagicMock
 from typing import Any
+from unittest.mock import patch
 
 # Import the module under test
-from src.ascend.audit import _audit_path, log_operation, read_audit
+from ascend.audit import _audit_path, log_operation, read_audit
 
 
 @pytest.fixture
 def mock_history_dir(tmp_path, monkeypatch):
-    """Fixture to mock HISTORY_DIR from ascend.config with a tmp_path."""
+    """Fixture to mock HISTORY_DIR from ascend.audit with a tmp_path."""
     history_dir = tmp_path / "history"
     
-    # Mock the ascend.config module
-    mock_config = Mock()
-    mock_config.HISTORY_DIR = history_dir
-    
-    monkeypatch.setattr("src_ascend_audit.config", mock_config)
-    
+    monkeypatch.setattr("ascend.audit.HISTORY_DIR", history_dir)
     return history_dir
 
 
@@ -205,18 +198,13 @@ class TestLogOperation:
         """Test log_operation raises permission_error when write permissions are denied."""
         command = "test_command"
         
-        # Create the directory but make it read-only
         mock_history_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(mock_history_dir, stat.S_IRUSR | stat.S_IXUSR)
-        
-        try:
-            # PermissionError is raised
+        with patch("builtins.open", side_effect=PermissionError) as denied:
             with pytest.raises(PermissionError):
                 log_operation(command, None, None, None)
-        finally:
-            # Restore permissions for cleanup
-            os.chmod(mock_history_dir, stat.S_IRWXU)
-    
+        denied.assert_called_once_with(mock_history_dir / "audit.jsonl", "a")
+
+
     def test_log_operation_json_serialization_error(self, mock_history_dir):
         """Test log_operation raises json_serialization_error for non-serializable objects."""
         command = "test_command"
@@ -226,13 +214,8 @@ class TestLogOperation:
             def __str__(self):
                 raise TypeError("Cannot convert to string")
         
-        # Mock json.dump to raise TypeError
-        with patch('src_ascend_audit.json.dump') as mock_dump:
-            mock_dump.side_effect = TypeError("Object not serializable")
-            
-            # TypeError is raised for non-serializable objects
-            with pytest.raises(TypeError):
-                log_operation(command, {"obj": NonSerializable()}, None, None)
+        with pytest.raises(TypeError):
+            log_operation(command, {"obj": NonSerializable()}, None, None)
     
     def test_log_operation_partial_optional_params(self, mock_history_dir):
         """Test log_operation with some optional parameters (only args and result)."""
@@ -349,20 +332,15 @@ class TestReadAudit:
         audit_file = mock_history_dir / "audit.jsonl"
         audit_file.parent.mkdir(parents=True, exist_ok=True)
         
-        # Create file and make it write-only
         with open(audit_file, 'w') as f:
             f.write(json.dumps({"command": "cmd1"}) + '\n')
-        
-        os.chmod(audit_file, stat.S_IWUSR)
-        
-        try:
-            # PermissionError is raised
+
+        with patch("builtins.open", side_effect=PermissionError) as denied:
             with pytest.raises(PermissionError):
                 read_audit(10)
-        finally:
-            # Restore permissions for cleanup
-            os.chmod(audit_file, stat.S_IRWXU)
-    
+        denied.assert_called_once_with(audit_file)
+
+
     def test_read_audit_single_entry(self, populated_audit_log):
         """Test read_audit with last_n=1."""
         audit_file, entries = populated_audit_log
