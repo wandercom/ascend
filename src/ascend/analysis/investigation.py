@@ -336,7 +336,7 @@ def misfire_audit(
 ) -> dict:
     """Compute the §9 misfire audit over investigated flags.
 
-    For each dimension, count the investigated flags whose verdict was
+    For each dimension, count the investigated flags whose latest verdict was
     ``'misfire'`` against the total investigated, derive the ``misfire_rate``,
     and recommend ``'demote_to_investigation_only'`` when the rate exceeds the
     ~30% threshold (§9). A dimension that cannot get below the threshold does
@@ -351,13 +351,18 @@ def misfire_audit(
     params: list[Any] = []
     where = "WHERE i.verdict IS NOT NULL"
     if since is not None:
-        where += " AND f.created_at >= ?"
+        where += " AND julianday(f.created_at) >= julianday(?)"
         params.append(since)
 
     rows = conn.execute(
         f"""
         SELECT f.dimension AS dimension, i.verdict AS verdict
         FROM investigations i
+        JOIN (
+            SELECT MAX(id) AS investigation_id
+            FROM investigations
+            GROUP BY flag_id
+        ) latest ON latest.investigation_id = i.id
         JOIN flags f ON f.id = i.flag_id
         {where}
         """,
