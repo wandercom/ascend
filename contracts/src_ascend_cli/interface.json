@@ -201,7 +201,7 @@
     "All subcommands support --json flag for JSON output where applicable",
     "Command handlers are imported lazily to minimize startup time",
     "Argument rewriting handles up to 3-word commands (e.g., 'plan goal create')",
-    "Default value for 'days' parameter is 30 in report and plan commands",
+    "The --days default is 90 for coach-outliers (bfd3157) and report-analysis (0a038a1). It is 30 for sync-backfill and all other report and plan commands with --days (report-performance, report-team, report-progress, report-git, report-dashboard, report-custom).",
     "Default status filter for meeting-items is 'open'",
     "Default status filter for plan-goal-list is 'active'"
   ],
