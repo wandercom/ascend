@@ -610,10 +610,15 @@ def test_generate_prep_no_config(mock_anthropic_client):
     recent_meetings = []
     open_items = []
     
-    with patch("ascend.config.load_config", return_value=None):
+    mock_anthropic_client.messages.create.return_value = Mock(content=[Mock(text="Test response")])
+    with patch("ascend.config.load_config", return_value=None) as load_config, patch(
+        "ascend.summarizer.log_operation"
+    ):
         result = generate_prep(member_name, recent_meetings, open_items, None, None, mock_anthropic_client)
-        
+
         assert result is None
+        load_config.assert_called_once_with()
+        mock_anthropic_client.messages.create.assert_not_called()
 
 
 def test_generate_prep_no_client(mock_config):

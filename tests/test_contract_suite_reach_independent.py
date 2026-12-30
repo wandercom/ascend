@@ -206,3 +206,52 @@ def test_schedule_to_cron_call_styles():
         minute=25,
     )
     assert positional == keyword == "25 14 * * 3"
+
+
+def test_common_location_rejects_bare_fallback(monkeypatch):
+    from tests.src_ascend_scheduler import contract_test
+
+    suite = contract_test.TestFindAscendPath()
+    suite.test_find_ascend_path_common_location()
+    monkeypatch.setattr(contract_test, "_find_ascend_path", lambda: "ascend")
+    suite.test_find_ascend_path_fallback()
+    with pytest.raises(AssertionError):
+        suite.test_find_ascend_path_common_location()
+
+
+def test_missing_config_rejects_default_substitution(monkeypatch):
+    from unittest.mock import Mock
+
+    from ascend.config import AscendConfig
+    from tests.src_ascend_summarizer import contract_test
+
+    generate = contract_test.generate_prep
+
+    def use_default(member, meetings, items, data, config, client):
+        return generate(member, meetings, items, data, AscendConfig(), client)
+
+    contract_test.test_generate_prep_no_config(Mock())
+    monkeypatch.setattr(contract_test, "generate_prep", use_default)
+    with pytest.raises(AssertionError):
+        contract_test.test_generate_prep_no_config(Mock())
+
+
+def test_permission_cases_with_unrestricted_access(tmp_path, monkeypatch):
+    from ascend.config import AscendConfig
+    from tests.src_ascend_audit import contract_test as audit
+    from tests.src_ascend_config import contract_test as config
+
+    monkeypatch.setattr("os.chmod", lambda *args, **kwargs: None)
+    config.test_get_config_value_io_error(tmp_path)
+    config.test_load_config_permission_denied(tmp_path)
+    config.test_save_config_io_error(tmp_path, AscendConfig())
+    config.test_set_config_value_io_error(tmp_path)
+    history = tmp_path / "history"
+    monkeypatch.setattr("ascend.audit.HISTORY_DIR", history)
+    audit.TestLogOperation().test_log_operation_permission_error(history)
+    audit.TestReadAudit().test_read_audit_permission_error(history)
+
+    path = tmp_path / "readable.yaml"
+    path.write_text("model: test")
+    monkeypatch.setattr("ascend.config.CONFIG_PATH", path)
+    assert config.get_config_value("model", None) == "test"

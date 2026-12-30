@@ -206,16 +206,14 @@ def test_load_config_permission_denied(temp_config_dir):
     """Load config when file exists but cannot be read."""
     config_file = temp_config_dir / "unreadable.yaml"
     config_file.write_text("model: test")
-    config_file.chmod(0o000)
-    
-    try:
+
+    with patch("builtins.open", side_effect=PermissionError) as denied:
         with pytest.raises((PermissionError, OSError, IOError)) as exc_info:
             load_config(config_file)
         
         # Should raise io_error
         assert exc_info.type in (PermissionError, OSError, IOError)
-    finally:
-        config_file.chmod(0o644)
+    denied.assert_called_with(config_file)
 
 
 # ============================================================================
@@ -300,20 +298,13 @@ def test_round_trip_save_load(temp_config_dir, valid_config):
 
 def test_save_config_io_error(temp_config_dir, valid_config):
     """Save config when file cannot be written due to permissions."""
-    # Create a read-only file
     config_path = temp_config_dir / "readonly.yaml"
     config_path.write_text("test")
-    config_path.chmod(0o444)
-    
-    # Make parent directory read-only too
-    temp_config_dir.chmod(0o555)
-    
-    try:
+
+    with patch("builtins.open", side_effect=PermissionError) as denied:
         with pytest.raises((PermissionError, OSError, IOError)):
             save_config(valid_config, config_path)
-    finally:
-        temp_config_dir.chmod(0o755)
-        config_path.chmod(0o644)
+    denied.assert_called_with(config_path, "w")
 
 
 def test_save_config_cannot_create_dirs(temp_config_dir, valid_config):
@@ -403,14 +394,12 @@ def test_get_config_value_io_error(temp_config_dir):
     """Get config value when cfg is None and cannot read config file."""
     config_path = temp_config_dir / "unreadable.yaml"
     config_path.write_text("model: test")
-    config_path.chmod(0o000)
-    
+
     with patch('ascend.config.CONFIG_PATH', config_path):
-        try:
+        with patch("builtins.open", side_effect=PermissionError) as denied:
             with pytest.raises((PermissionError, OSError, IOError)):
                 get_config_value("model", None)
-        finally:
-            config_path.chmod(0o644)
+    denied.assert_called_with(config_path)
 
 
 # ============================================================================
@@ -518,16 +507,16 @@ def test_set_config_value_io_error(temp_config_dir):
     """Set value when cannot read or write config file."""
     config_path = temp_config_dir / "unwritable.yaml"
     config_path.write_text("model: test")
-    config_path.chmod(0o444)
-    
-    temp_config_dir.chmod(0o555)
-    
-    try:
+
+    def deny_write(path, mode="r"):
+        if mode == "w":
+            raise PermissionError(path)
+        return path.open(mode)
+
+    with patch("builtins.open", side_effect=deny_write) as denied:
         with pytest.raises((PermissionError, OSError, IOError)):
             set_config_value("model", "new-model", config_path)
-    finally:
-        temp_config_dir.chmod(0o755)
-        config_path.chmod(0o644)
+    denied.assert_called_with(config_path, "w")
 
 
 # ============================================================================

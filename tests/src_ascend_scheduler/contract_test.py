@@ -457,8 +457,8 @@ class TestFindAscendPath:
         mock_exists.side_effect = exists_side_effect
         
         result = _find_ascend_path()
-        # Should find it in common location
         assert 'ascend' in result
+        assert result == '/usr/local/bin/ascend'
     
     @patch('shutil.which')
     @patch('pathlib.Path.exists')

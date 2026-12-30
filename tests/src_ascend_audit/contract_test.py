@@ -8,11 +8,10 @@ the audit path to temporary directories.
 
 import pytest
 import json
-import os
-import stat
 from pathlib import Path
 from datetime import datetime
 from typing import Any
+from unittest.mock import patch
 
 # Import the module under test
 from ascend.audit import _audit_path, log_operation, read_audit
@@ -199,18 +198,13 @@ class TestLogOperation:
         """Test log_operation raises permission_error when write permissions are denied."""
         command = "test_command"
         
-        # Create the directory but make it read-only
         mock_history_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(mock_history_dir, stat.S_IRUSR | stat.S_IXUSR)
-        
-        try:
-            # PermissionError is raised
+        with patch("builtins.open", side_effect=PermissionError) as denied:
             with pytest.raises(PermissionError):
                 log_operation(command, None, None, None)
-        finally:
-            # Restore permissions for cleanup
-            os.chmod(mock_history_dir, stat.S_IRWXU)
-    
+        denied.assert_called_once_with(mock_history_dir / "audit.jsonl", "a")
+
+
     def test_log_operation_json_serialization_error(self, mock_history_dir):
         """Test log_operation raises json_serialization_error for non-serializable objects."""
         command = "test_command"
@@ -338,20 +332,15 @@ class TestReadAudit:
         audit_file = mock_history_dir / "audit.jsonl"
         audit_file.parent.mkdir(parents=True, exist_ok=True)
         
-        # Create file and make it write-only
         with open(audit_file, 'w') as f:
             f.write(json.dumps({"command": "cmd1"}) + '\n')
-        
-        os.chmod(audit_file, stat.S_IWUSR)
-        
-        try:
-            # PermissionError is raised
+
+        with patch("builtins.open", side_effect=PermissionError) as denied:
             with pytest.raises(PermissionError):
                 read_audit(10)
-        finally:
-            # Restore permissions for cleanup
-            os.chmod(audit_file, stat.S_IRWXU)
-    
+        denied.assert_called_once_with(audit_file)
+
+
     def test_read_audit_single_entry(self, populated_audit_log):
         """Test read_audit with last_n=1."""
         audit_file, entries = populated_audit_log
