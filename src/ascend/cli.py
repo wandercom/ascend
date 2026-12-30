@@ -491,7 +491,7 @@ def _rewrite_args(argv: list[str]) -> list[str]:
     return argv
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None) -> int | None:
     """CLI entry point.
 
     A time the user gave, or a configured value (the time zone, a git
@@ -502,12 +502,12 @@ def main(argv: list[str] | None = None) -> None:
     from ascend.output import exit_with_error
     from ascend.worktime import TimeError
     try:
-        _dispatch(argv)
+        return _dispatch(argv)
     except (TimeError, ConfigError) as exc:
         exit_with_error(str(exc))
 
 
-def _dispatch(argv: list[str] | None = None) -> None:
+def _dispatch(argv: list[str] | None = None) -> int | None:
     """Parse the command line and run the command."""
     parser = _build_parser()
 
@@ -686,7 +686,7 @@ def _dispatch(argv: list[str] | None = None) -> None:
 
     elif args.command == "plan-goal-update":
         from ascend.commands.plan import cmd_plan_goal_update
-        cmd_plan_goal_update(args)
+        return cmd_plan_goal_update(args)
 
     elif args.command == "plan-pip-create":
         from ascend.commands.plan import cmd_plan_pip_create
@@ -762,4 +762,4 @@ def _dispatch(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

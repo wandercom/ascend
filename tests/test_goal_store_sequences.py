@@ -3,6 +3,7 @@
 import json
 import random
 import sqlite3
+import sys
 from contextlib import closing, redirect_stdout
 from io import StringIO
 from unittest.mock import Mock, patch
@@ -16,10 +17,9 @@ from ascend.db import init_db
 
 def _command(*args):
     output = StringIO()
-    code = 0
     with redirect_stdout(output):
         try:
-            main(["plan", "goal", *args, "--json"])
+            sys.exit(main(["plan", "goal", *args, "--json"]))
         except SystemExit as exc:
             code = exc.code if exc.code is not None else 0
     return code, json.loads(output.getvalue())
@@ -86,8 +86,8 @@ def _race(path, expected, action):
     return final, [(reply, (0, own)), (second, (0, final))]
 
 
-@pytest.mark.parametrize("seed", range(10))
-def test_goal_store_sequence(seed, tmp_path, monkeypatch):
+@pytest.fixture
+def goal_store(tmp_path, monkeypatch):
     path = tmp_path / "goals.db"
     monkeypatch.setattr(plan, "DB_PATH", path)
     monkeypatch.setattr("ascend.audit.HISTORY_DIR", tmp_path / "history")
@@ -98,7 +98,37 @@ def test_goal_store_sequence(seed, tmp_path, monkeypatch):
         )
         conn.commit()
         expected, = _rows(conn)
+    return path, expected
 
+
+def test_update_missing_goal(goal_store):
+    path, expected = goal_store
+    code, error = _command("update", "999", "--value", "2")
+    assert error == {"error": "goal #999 not found"}
+    assert code != 0
+    _check_store(path, expected)
+
+
+@pytest.mark.parametrize("action", ["race_value", "race_status"])
+def test_update_reply_before_second_write(goal_store, action):
+    path, expected = goal_store
+    final, checks = _race(path, expected, action)
+    for actual, wanted in checks:
+        assert actual == wanted
+    _check_store(path, final)
+
+
+def test_update_without_second_writer(goal_store):
+    path, expected = goal_store
+    reply = _command("update", "1", "--value", "2")
+    updated = _snapshot(path, {**expected, "current_value": 2})
+    assert reply == (0, updated)
+    _check_store(path, updated)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_goal_store_sequence(seed, goal_store):
+    path, expected = goal_store
     rng = random.Random(seed)
     actions = rng.choices(
         ["value", "activate", "race_value", "race_status", "missing"],
