@@ -65,6 +65,12 @@ def merge_metrics(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
                     merged[key] = value  # the latest row that carries it wins
             elif key == "pr_cycle_hours":
                 merged[key] = list(merged.get(key, [])) + list(value or [])
+            elif key in ("prod_lines_added", "test_lines_added"):
+                # Keep null if no count was reported, without erasing earlier lines.
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    merged[key] = (merged.get(key) or 0) + value
+                else:
+                    merged.setdefault(key, None)
             elif isinstance(value, (int, float)) and not isinstance(value, bool):
                 merged[key] = merged.get(key, 0) + value
             else:
@@ -91,10 +97,9 @@ def merge_metrics(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
         or "test_lines_added" in merged
         or any("test_ratio" in m for m in rows)
     ):
-        authored = merged.get("prod_lines_added", 0) + merged.get("test_lines_added", 0)
-        merged["test_ratio"] = (
-            round(merged.get("test_lines_added", 0) / authored, 3) if authored else 0.0
-        )
+        tests = merged.get("test_lines_added") or 0
+        authored = (merged.get("prod_lines_added") or 0) + tests
+        merged["test_ratio"] = round(tests / authored, 3) if authored else 0.0
     if "review_criticality_sum" in merged:
         given = merged.get("reviews_given", 0)
         merged["review_avg_criticality"] = (

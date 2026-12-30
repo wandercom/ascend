@@ -43,6 +43,24 @@ class DailySnapshotRatios(unittest.TestCase):
                     }
                     self.assertEqual(row["metrics"], expected)
 
+    def test_null_line_counts(self):
+        day = "2026-01-11"
+        with TemporaryDirectory() as root:
+            path = Path(root) / "daily.db"
+            database(path)
+            for metrics, expected in [
+                ({"prod_lines_added": 3}, {"prod_lines_added": 3}),
+                ({"test_lines_added": None},
+                 {"prod_lines_added": 3, "test_lines_added": None, "test_ratio": 0.0}),
+                ({"prod_lines_added": None, "test_lines_added": 1, "test_ratio": 0.9},
+                 {"prod_lines_added": 3, "test_lines_added": 1, "test_ratio": 0.25}),
+            ]:
+                with closing(get_connection(path)) as conn, conn:
+                    insert(conn, 1, day, metrics)
+                with closing(get_connection(path)) as conn:
+                    row, = member_days(conn, 1, day, day)
+                    self.assertEqual(row["metrics"], expected)
+
     def test_weekly_revisions(self):
         for seed in range(10):
             with self.subTest(seed=seed), TemporaryDirectory() as root:
