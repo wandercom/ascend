@@ -206,18 +206,22 @@ def take_snapshot(
                 fetch_member_issues, get_effective_team_ids, bug_share, count_reopened,
             )
             team_ids = get_effective_team_ids(config)
-            all_issues: list[dict] = []
+            all_issues: list[dict[str, Any]] = []
             team_receipts: list[bool | None] = []
+            # The Linear query serializes the lower bound with a UTC suffix.
+            linear_since = since.astimezone(timezone.utc) if since.tzinfo else since
             for team_id in team_ids:
-                issues = fetch_member_issues(linear_api_key, team_id, member_name, since)
+                try:
+                    issues = fetch_member_issues(
+                        linear_api_key, team_id, member_name, linear_since
+                    )
+                except Exception as e:
+                    # Keep earlier teams' counts, but mark the read incomplete.
+                    errors.append(f"linear: {e}")
+                    team_receipts.append(False)
+                    break
                 team_receipts.append(getattr(issues, "coverage_complete", None))
                 all_issues.extend(issues)
-                for issue in issues:
-                    state = (issue.get("state", {}).get("name", "") or "").lower()
-                    if "done" in state or "complete" in state:
-                        metrics["issues_completed"] += 1
-                    elif "progress" in state or "started" in state:
-                        metrics["issues_in_progress"] += 1
                 # Repeated failures (§1.D, heaviest-weighted) — reopened transitions.
                 try:
                     metrics["reopened"] += count_reopened(
@@ -231,8 +235,20 @@ def take_snapshot(
                 availability["linear"] = "unavailable"
             else:
                 availability["linear"] = "unknown"
-            # Bug-fix share (§1.D) across all issues touched this window.
-            metrics["bug_share"] = bug_share(all_issues)
+            if all_issues:
+                from ascend.integrations.completed_work import (
+                    completed_issues, workflow_type,
+                )
+
+                metrics["issues_in_progress"] = sum(
+                    1 for issue in all_issues if workflow_type(issue) == "started"
+                )
+                completed = completed_issues(all_issues, linear_since, until)
+                metrics["issues_completed"] = len(completed)
+                # Keep the default on a failed team read. Coaching uses nonzero
+                # shares even when the source is marked unavailable.
+                if availability["linear"] != "unavailable":
+                    metrics["bug_share"] = bug_share(completed)
         except Exception as e:
             errors.append(f"linear: {e}")
     else:
