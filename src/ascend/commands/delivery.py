@@ -176,4 +176,8 @@ def cmd_report_delivery(args):
     for key, value in report.items():
         encoded = str(value) if isinstance(value, Decimal) else json.dumps(value)
         fields.append(f"{json.dumps(key)}: {encoded}")
-    print("{" + ", ".join(fields) + "}")
+    text = "{" + ", ".join(fields) + "}"
+    print(text)
+    if getattr(args, "copy", False):
+        from ascend.output import copy_to_clipboard
+        copy_to_clipboard(text)
