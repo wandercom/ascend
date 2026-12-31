@@ -31,6 +31,9 @@ class AscendConfig:
     slack_bot_token_env: Optional[str] = None # optional, Environment variable name for Slack bot token
     github_org: Optional[str] = None         # optional, GitHub organization name
     manager_name: Optional[str] = None       # optional, Optional manager name
+    timezone: Optional[str] = ""             # optional, IANA time zone for snapshot days (empty or whitespace means the local zone)
+    git_log_timeout_seconds: Optional[int] = 300 # optional, Per-repository git log timeout in seconds (whole number >= 1)
+    git_workers: Optional[int] = 8           # optional, Repositories fetched and read at once (whole number >= 1)
 
 def load_config(
     config_path: Optional[Path] = None,
@@ -44,7 +47,8 @@ def load_config(
 
     Errors:
       - yaml_parse_error (yaml.YAMLError): YAML file is malformed or invalid
-      - pydantic_validation_error (pydantic.ValidationError): Loaded YAML data fails Pydantic validation
+      - config_error (ConfigError): git_log_timeout_seconds or git_workers is not a whole number of 1 or more. Strings, floats and booleans are invalid.
+      - pydantic_validation_error (pydantic.ValidationError): Field validation fails and no setting triggers ConfigError
       - file_permission_error (PermissionError): Insufficient permissions to read config file
       - io_error (IOError): File system I/O error during read
 
