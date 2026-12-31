@@ -1,10 +1,11 @@
 # Ascend configuration — copy to ~/.ascend/config.yaml and customize
 # Or use: ascend config set KEY VALUE
 
-# Paths
-repos_dir: ~/ascend-data/repos
-reports_dir: ~/ascend-data/reports
-config_dir: ~/ascend-data/config
+# Paths default to subdirectories of ascend-data in your home directory.
+# To override one, uncomment its line and use an absolute path (no ~).
+# repos_dir: /srv/ascend-data/repos
+# reports_dir: /srv/ascend-data/reports
+# config_dir: /srv/ascend-data/config
 
 # AI (Claude) — set the env var name that holds your Anthropic API key
 anthropic_api_key_env: ASCEND_ANTHROPIC_API_KEY
