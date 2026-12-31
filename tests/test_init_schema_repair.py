@@ -9,6 +9,8 @@ import pytest
 from ascend.db import get_connection, init_db
 
 APPLIED_AT = "2026-11-01 00:00:00"
+# SQLite's datetime('now') never produces a trailing Z, even in the same second.
+MEETING_CREATED_AT = "2026-11-03T12:00:00Z"
 
 
 @pytest.fixture
@@ -109,12 +111,17 @@ def test_repeated_init_restores_coaching_entries(current_db: Path) -> None:
 
 
 def _insert_meeting(
-    conn: sqlite3.Connection, meeting_id: int, raw_text: str, summary: str | None = None
+    conn: sqlite3.Connection,
+    meeting_id: int,
+    raw_text: str,
+    summary: str | None = None,
+    *,
+    created_at: str = MEETING_CREATED_AT,
 ) -> None:
     conn.execute(
-        "INSERT INTO meetings (id, member_id, date, raw_text, summary) "
-        "VALUES (?, 17, '2026-11-03', ?, ?)",
-        (meeting_id, raw_text, summary),
+        "INSERT INTO meetings (id, member_id, date, raw_text, summary, created_at) "
+        "VALUES (?, 17, '2026-11-03', ?, ?, ?)",
+        (meeting_id, raw_text, summary, created_at),
     )
 
 
@@ -128,7 +135,13 @@ def _matches(conn: sqlite3.Connection, term: str) -> list[int]:
 def test_init_indexes_existing_meetings_when_fts_is_missing(current_db: Path) -> None:
     meetings = "SELECT * FROM meetings ORDER BY id"
     with closing(sqlite3.connect(current_db)) as conn, conn:
-        _insert_meeting(conn, 22, "Review the samples", summary="Start with amber")
+        _insert_meeting(
+            conn,
+            22,
+            "Review the samples",
+            summary="Start with amber",
+            created_at="2026-11-03T09:00:00Z",
+        )
         _insert_meeting(conn, 23, "Discuss the moonstone sample")
         original = conn.execute(meetings).fetchall()
         conn.execute("DROP TABLE meetings_fts")
@@ -139,6 +152,20 @@ def test_init_indexes_existing_meetings_when_fts_is_missing(current_db: Path) ->
         assert _matches(conn, "moonstone") == [23]
         assert _matches(conn, "amber") == [22]
         assert conn.execute(meetings).fetchall() == original
+
+
+def test_repeated_init_preserves_meeting_created_at(current_db: Path) -> None:
+    with closing(sqlite3.connect(current_db)) as conn, conn:
+        _insert_meeting(conn, 23, "Discuss the moonstone sample")
+        conn.execute("DROP TABLE meetings_fts")
+
+    init_db(current_db).close()
+    init_db(current_db).close()
+
+    with closing(sqlite3.connect(current_db)) as conn:
+        assert _matches(conn, "moonstone") == [23]
+        row = conn.execute("SELECT created_at FROM meetings WHERE id = 23").fetchone()
+        assert row == (MEETING_CREATED_AT,)
 
 
 def test_init_restores_meeting_insert_trigger(current_db: Path) -> None:
