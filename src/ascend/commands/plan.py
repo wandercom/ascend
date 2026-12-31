@@ -18,10 +18,26 @@ def _get_conn() -> sqlite3.Connection:
     return get_connection(DB_PATH)
 
 
+def _decimal_id(identifier: str) -> Optional[str]:
+    """Normalize decimal digits as text so even very long IDs are safe to bind."""
+    if not identifier.isdecimal():
+        return None
+    return "".join(str(int(digit)) for digit in identifier)
+
+
 def _resolve_member(identifier: str, conn: sqlite3.Connection) -> Optional[dict]:
     """Resolve member by name, github, email, or ID."""
     if identifier.isdigit():
-        row = conn.execute("SELECT * FROM members WHERE id = ?", (int(identifier),)).fetchone()
+        # Only fall back to a numeric name or handle if it identifies one member.
+        row = conn.execute(
+            """SELECT * FROM members WHERE id = COALESCE(
+                   (SELECT id FROM members WHERE id = ?),
+                   (SELECT MIN(id) FROM members
+                    WHERE LOWER(name) = LOWER(?) OR github = ?
+                    HAVING COUNT(*) = 1)
+               )""",
+            (_decimal_id(identifier), identifier, identifier),
+        ).fetchone()
     else:
         row = conn.execute(
             "SELECT * FROM members WHERE LOWER(name) = LOWER(?) OR github = ? OR email = ?",
@@ -103,17 +119,17 @@ def cmd_plan_goal_create(args: argparse.Namespace) -> None:
         member_id = m["id"]
 
     if args.team:
-        if args.team.isdigit():
-            team_row = conn.execute("SELECT id FROM teams WHERE id = ?", (int(args.team),)).fetchone()
-        else:
-            team_row = conn.execute(
-                "SELECT id FROM teams WHERE LOWER(name) = LOWER(?)", (args.team,)
-            ).fetchone()
-        if not team_row:
+        team_id = conn.execute(
+            """SELECT COALESCE(
+                   (SELECT id FROM teams WHERE id = ?),
+                   (SELECT id FROM teams WHERE LOWER(name) = LOWER(?))
+               )""",
+            (_decimal_id(args.team), args.team),
+        ).fetchone()[0]
+        if team_id is None:
             conn.close()
             render_output({"error": f"team '{args.team}' not found"}, json_mode=True)
             return
-        team_id = team_row["id"]
 
     cycle = args.cycle or _current_cycle()
     goal_type = args.type
