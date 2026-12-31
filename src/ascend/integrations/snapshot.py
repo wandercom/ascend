@@ -245,7 +245,10 @@ def take_snapshot(
                 )
                 completed = completed_issues(all_issues, linear_since, until)
                 metrics["issues_completed"] = len(completed)
-                metrics["bug_share"] = bug_share(completed)
+                # Keep the default on a failed team read. Coaching uses nonzero
+                # shares even when the source is marked unavailable.
+                if availability["linear"] != "unavailable":
+                    metrics["bug_share"] = bug_share(completed)
         except Exception as e:
             errors.append(f"linear: {e}")
     else:

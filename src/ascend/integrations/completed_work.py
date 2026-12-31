@@ -7,14 +7,21 @@ from typing import Any, Iterable, Optional
 
 from ascend.worktime import parse_instant
 
+_Key = str | int
+_UNDATED = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _state_type(state: dict[str, Any]) -> str:
+    raw_type = state.get("type")
+    return raw_type.strip().lower() if isinstance(raw_type, str) else ""
+
 
 def workflow_type(issue: dict[str, Any]) -> str:
     """Prefer the workflow type, keeping the original name checks for older reads."""
     state = issue.get("state")
     if not isinstance(state, dict):
         return ""
-    raw_type = state.get("type")
-    kind = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+    kind = _state_type(state)
     if kind:
         return kind
     raw_name = state.get("name")
@@ -26,12 +33,47 @@ def workflow_type(issue: dict[str, Any]) -> str:
     return ""
 
 
-def _issue_key(issue: dict[str, Any]) -> str | int | None:
-    for field in ("id", "identifier"):
-        key = issue.get(field)
-        if type(key) is int or (isinstance(key, str) and key.strip()):
-            return key
+def _key(value: Any) -> _Key | None:
+    if type(value) is int or (isinstance(value, str) and value.strip()):
+        return value
     return None
+
+
+def _revision(issue: dict[str, Any]) -> tuple[datetime, bool, bool]:
+    """For the same edit, prefer explicit workflow and completion fields."""
+    updated = parse_instant(issue.get("updatedAt"))
+    completed = parse_instant(issue.get("completedAt"))
+    state = issue.get("state")
+    typed = isinstance(state, dict) and bool(_state_type(state))
+    return updated or completed or _UNDATED, typed, completed is not None
+
+
+def _latest_issues(issues: Iterable[dict[str, Any]]) -> Iterable[dict[str, Any]]:
+    # Look through every team before resolving identifier-only legacy records.
+    # Once two IDs claim an identifier, it cannot establish either identity.
+    aliases: dict[_Key, _Key | None] = {}
+    records = []
+    for issue in issues:
+        issue_id = _key(issue.get("id"))
+        identifier = _key(issue.get("identifier"))
+        records.append((issue, issue_id, identifier))
+        if issue_id is not None and identifier is not None:
+            if aliases.setdefault(identifier, issue_id) != issue_id:
+                aliases[identifier] = None
+
+    latest: dict[tuple[str, _Key], dict[str, Any]] = {}
+    for position, (issue, issue_id, identifier) in enumerate(records):
+        if issue_id is None and identifier is not None:
+            issue_id = aliases.get(identifier)
+        if issue_id is not None:
+            key = ("id", issue_id)
+        elif identifier is not None:
+            key = ("identifier", identifier)
+        else:
+            key = ("row", position)
+        if key not in latest or _revision(issue) > _revision(latest[key]):
+            latest[key] = issue
+    return latest.values()
 
 
 def completed_issues(
@@ -52,8 +94,8 @@ def completed_issues(
         return []
 
     completed: list[dict[str, Any]] = []
-    seen: set[str | int] = set()
-    for issue in issues:
+    # A later read can reopen an issue or move its completion out of the window.
+    for issue in _latest_issues(issues):
         if workflow_type(issue) != "completed":
             continue
         at = parse_instant(issue.get("completedAt"))
@@ -62,11 +104,5 @@ def completed_issues(
         if at is not None and (at < since or (until is not None and at >= until)):
             continue
 
-        # Only a stable issue key can establish that two records are the same.
-        key = _issue_key(issue)
-        if key is not None:
-            if key in seen:
-                continue
-            seen.add(key)
         completed.append(issue)
     return completed
