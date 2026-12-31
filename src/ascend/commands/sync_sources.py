@@ -88,28 +88,33 @@ class SyncRun(BaseModel):
 
 
 def start_run(
-    conn: sqlite3.Connection, config: Any, *, hours: Optional[int],
+    get_conn: Callable[[], sqlite3.Connection], config: Any, *, hours: Optional[int],
     since_text: Optional[str], member_filter: Optional[str],
     resolve_member: Callable[[str, sqlite3.Connection], Optional[dict]],
 ) -> SyncRun:
-    """Fix the run start and validate the request. Raises TimeError on misuse."""
+    """Validate first because opening the database can create or upgrade it."""
     zone = workspace_zone(config)
     run_start = clock.now()
     request = read_request(hours, since_text, run_start, zone)
-    # Freeze both the roster and the names that rule out false Linear matches.
-    roster = []
-    excluded_names = []
-    for row in conn.execute(_ROSTER_SQL):
-        entry = dict(row)
-        if entry.pop("is_current"):
-            roster.append(entry)
-        else:
-            excluded_names.append(entry["name"])
-    member = resolve_member(member_filter, conn) if member_filter else None
-    return SyncRun(
-        conn=conn, config=config, zone=zone, run_start=run_start, request=request,
-        roster=roster, excluded_names=excluded_names, member=member, member_filter=member_filter,
-    )
+    conn = get_conn()
+    try:
+        # Freeze both the roster and the names that rule out false Linear matches.
+        roster = []
+        excluded_names = []
+        for row in conn.execute(_ROSTER_SQL):
+            entry = dict(row)
+            if entry.pop("is_current"):
+                roster.append(entry)
+            else:
+                excluded_names.append(entry["name"])
+        member = resolve_member(member_filter, conn) if member_filter else None
+        return SyncRun(
+            conn=conn, config=config, zone=zone, run_start=run_start, request=request,
+            roster=roster, excluded_names=excluded_names, member=member, member_filter=member_filter,
+        )
+    except BaseException:
+        conn.close()
+        raise
 
 
 def settle(
