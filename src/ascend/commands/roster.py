@@ -7,6 +7,7 @@ import csv
 import re
 import sqlite3
 from contextlib import closing
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional
 
@@ -49,6 +50,46 @@ def _resolve_member(identifier: str, conn: sqlite3.Connection) -> Optional[sqlit
         return row
     row = conn.execute("SELECT * FROM members WHERE email LIKE ?", (f"%{identifier}%",)).fetchone()
     return row
+
+
+def _resolve_team(identifier: str, conn: sqlite3.Connection) -> Optional[int]:
+    """Prefer an existing decimal ID, then try the team name."""
+    if identifier.isdecimal():
+        team_id = "".join(str(int(digit)) for digit in identifier)
+        row = conn.execute("SELECT id FROM teams WHERE id = ?", (team_id,)).fetchone()
+        if not row:
+            row = conn.execute("SELECT id FROM teams WHERE name = ?", (identifier,)).fetchone()
+        return row["id"] if row else None
+
+    row = conn.execute(
+        "SELECT id FROM teams WHERE LOWER(name) = LOWER(?)", (identifier,)
+    ).fetchone()
+    if row:
+        return row["id"]
+
+    # SQLite's built-in LOWER only handles ASCII.
+    name = identifier.casefold()
+    for team in conn.execute("SELECT id, name FROM teams"):
+        if team["name"].casefold() == name:
+            return team["id"]
+
+    # Preserve other numeric spellings accepted by SQLite on add, without rounding.
+    row = conn.execute("SELECT id FROM teams WHERE id = ?", (identifier,)).fetchone()
+    if row:
+        try:
+            if Decimal(identifier) == row["id"]:
+                return row["id"]
+        except InvalidOperation:
+            pass
+    return None
+
+
+def _team_not_found(args: argparse.Namespace) -> None:
+    message = f"team '{args.team}' not found"
+    if getattr(args, "json", False):
+        render_output({"error": message}, json_mode=True)
+    else:
+        render_output(f"Error: {message}")
 
 
 def cmd_roster_list(args: argparse.Namespace) -> None:
@@ -99,32 +140,40 @@ def cmd_roster_list(args: argparse.Namespace) -> None:
 
 def cmd_roster_add(args: argparse.Namespace) -> None:
     """Add a new member."""
-    conn = _get_conn()
+    with closing(_get_conn()) as conn:
+        team = getattr(args, "team", None)
+        if team is not None:
+            conn.execute("BEGIN IMMEDIATE")
 
-    # Check for duplicate github
-    if args.github:
-        existing = conn.execute("SELECT id FROM members WHERE github = ?", (args.github,)).fetchone()
-        if existing:
-            conn.close()
-            render_output(f"Error: member with github '{args.github}' already exists (id={existing['id']})")
-            return
+        # Check for duplicate github
+        if getattr(args, "github", None):
+            existing = conn.execute("SELECT id FROM members WHERE github = ?", (args.github,)).fetchone()
+            if existing:
+                render_output(f"Error: member with github '{args.github}' already exists (id={existing['id']})")
+                return
 
-    conn.execute(
-        """INSERT INTO members (name, email, github, slack, phone, title, team_id, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'active')""",
-        (
-            args.name,
-            getattr(args, "email", None),
-            getattr(args, "github", None),
-            getattr(args, "slack", None),
-            getattr(args, "phone", None),
-            getattr(args, "title", None),
-            getattr(args, "team", None),
-        ),
-    )
-    conn.commit()
-    member_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-    conn.close()
+        team_id = None
+        if team is not None:
+            team_id = _resolve_team(str(team), conn)
+            if team_id is None:
+                _team_not_found(args)
+                return
+
+        conn.execute(
+            """INSERT INTO members (name, email, github, slack, phone, title, team_id, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'active')""",
+            (
+                args.name,
+                getattr(args, "email", None),
+                getattr(args, "github", None),
+                getattr(args, "slack", None),
+                getattr(args, "phone", None),
+                getattr(args, "title", None),
+                team_id,
+            ),
+        )
+        conn.commit()
+        member_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
     log_operation("roster add", args={"name": args.name, "id": member_id})
 
@@ -136,47 +185,41 @@ def cmd_roster_add(args: argparse.Namespace) -> None:
 
 def cmd_roster_edit(args: argparse.Namespace) -> None:
     """Edit an existing member."""
-    conn = _get_conn()
-    row = _resolve_member(args.member, conn)
-    if not row:
-        conn.close()
-        render_output(f"Error: member '{args.member}' not found")
-        return
+    with closing(_get_conn()) as conn:
+        team = getattr(args, "team", None)
+        if team is not None:
+            conn.execute("BEGIN IMMEDIATE")
 
-    fields = ["name", "email", "personal_email", "github", "slack", "phone", "title", "status"]
-    updates = []
-    params = []
-    for field in fields:
-        value = getattr(args, field, None)
-        if value is not None:
-            updates.append(f"{field} = ?")
-            params.append(value)
+        row = _resolve_member(args.member, conn)
+        if not row:
+            render_output(f"Error: member '{args.member}' not found")
+            return
 
-    if getattr(args, "team", None):
-        updates.append("team_id = ?")
-        # Resolve team by name or id
-        team_val = args.team
-        if team_val.isdigit():
-            params.append(int(team_val))
-        else:
-            team_row = conn.execute("SELECT id FROM teams WHERE LOWER(name) = LOWER(?)", (team_val,)).fetchone()
-            if team_row:
-                params.append(team_row["id"])
-            else:
-                conn.close()
-                render_output(f"Error: team '{team_val}' not found")
+        fields = ["name", "email", "personal_email", "github", "slack", "phone", "title", "status"]
+        updates = []
+        params = []
+        for field in fields:
+            value = getattr(args, field, None)
+            if value is not None:
+                updates.append(f"{field} = ?")
+                params.append(value)
+
+        if team is not None:
+            team_id = _resolve_team(str(team), conn)
+            if team_id is None:
+                _team_not_found(args)
                 return
+            updates.append("team_id = ?")
+            params.append(team_id)
 
-    if not updates:
-        conn.close()
-        render_output("No fields to update. Use --name, --email, --github, etc.")
-        return
+        if not updates:
+            render_output("No fields to update. Use --name, --email, --github, etc.")
+            return
 
-    updates.append("updated_at = datetime('now')")
-    params.append(row["id"])
-    conn.execute(f"UPDATE members SET {', '.join(updates)} WHERE id = ?", params)
-    conn.commit()
-    conn.close()
+        updates.append("updated_at = datetime('now')")
+        params.append(row["id"])
+        conn.execute(f"UPDATE members SET {', '.join(updates)} WHERE id = ?", params)
+        conn.commit()
 
     log_operation("roster edit", args={"member": args.member, "fields": len(updates) - 1})
     render_output(f"Updated member: {row['name']}", json_mode=getattr(args, "json", False))
@@ -195,7 +238,7 @@ def cmd_roster_show(args: argparse.Namespace) -> None:
 
     # Get team info
     team_name = None
-    if member.team_id:
+    if member.team_id is not None:
         team_row = conn.execute("SELECT name FROM teams WHERE id = ?", (member.team_id,)).fetchone()
         if team_row:
             team_name = team_row["name"]
