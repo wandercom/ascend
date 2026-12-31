@@ -138,6 +138,8 @@ def fetch_prs(
     repo_slug: str, since: datetime, *, until: datetime | None = None,
 ) -> dict[str, Any]:
     """Fetch open and recently merged PRs via gh CLI.  Results are cached."""
+    # Keep the cutoff local to this call so cache hits use the requested window.
+    flow_window = {"flow_until": until.isoformat()} if until is not None else {}
     if repo_slug in _pr_cache:
         cached = _pr_cache[repo_slug]
         # Re-filter merged PRs for the current time window
@@ -150,7 +152,7 @@ def fetch_prs(
         )
         return {
             "error": cached.get("error"), "open": cached.get("open", []), "merged": merged,
-            "coverage_complete": complete,
+            "coverage_complete": complete, **flow_window,
         }
 
     fields = "number,title,author,state,createdAt,updatedAt,mergedAt,closedAt,reviewDecision,latestReviews,mergedBy,url"
@@ -172,7 +174,10 @@ def fetch_prs(
         _pr_cache[repo_slug] = {
             "error": err, "open": [], "all_merged": [], "coverage_complete": False,
         }
-        return {"error": err, "open": [], "merged": [], "coverage_complete": False}
+        return {
+            "error": err, "open": [], "merged": [],
+            "coverage_complete": False, **flow_window,
+        }
 
     open_prs = _parse_pr_list(stdout_open) if rc_open == 0 else []
     all_merged = _parse_pr_list(stdout_merged) if rc_merged == 0 else []
@@ -189,7 +194,7 @@ def fetch_prs(
     }
     return {
         "error": None, "open": open_prs, "merged": merged_prs,
-        "coverage_complete": complete,
+        "coverage_complete": complete, **flow_window,
     }
 
 
@@ -220,6 +225,7 @@ def fetch_all_github(
     Iterates repos once, collects commits for all members via git log,
     fetches PRs once per repo (cached), then distributes results.
     Returns {github_handle: {commits: [...], prs: {open: [...], merged: [...]}}}.
+    For bounded reads, each member's prs also carries the cutoff for flow metrics.
     """
     repos_path = Path(repos_dir)
     if not repos_path.exists():
@@ -379,6 +385,8 @@ def fetch_all_github(
     _tally_rework_and_foundation(touch_index, result)
     for row in result.values():
         row["coverage_complete"] = complete
+        if until is not None:
+            row["prs"]["flow_until"] = until.isoformat()
     return result
 
 
@@ -430,6 +438,7 @@ def _parse_pr_list(stdout: str) -> list[dict[str, Any]]:
             "review_status": _review_label(review),
             "reviewers": _extract_reviewers(pr),
             "created_at": pr.get("createdAt", ""),
+            "updated_at": pr.get("updatedAt", ""),
             "merged_at": pr.get("mergedAt", ""),
             "merged_by": (pr.get("mergedBy") or {}).get("login", "") if isinstance(pr.get("mergedBy"), dict) else "",
             "human_approvals": _count_human_reviews(pr, "APPROVED"),
@@ -673,10 +682,14 @@ def compute_flow_metrics(
 ) -> dict[str, Any]:
     """Flow & latency metrics (ANALYSIS_STANDARD §1.C) over a member's PRs.
 
-    ``prs`` is shaped ``{"open": [...], "merged": [...]}`` where each PR is a
-    raw dict with camelCase keys (createdAt, updatedAt, mergedAt). Timestamps
-    are ISO8601 strings that may end in 'Z'. PRs with missing/unparseable
-    timestamps are skipped gracefully (never raise).
+    ``prs`` is shaped ``{"open": [...], "merged": [...]}``. Each PR can use
+    raw GitHub keys (createdAt, updatedAt, mergedAt) or the snake_case keys
+    from ``_parse_pr_list``. Raw keys take precedence when both are present.
+    Timestamps are ISO8601 strings that may end in 'Z'. Missing or
+    unparseable timestamps are skipped.
+
+    A bounded fetch includes ``flow_until``. The open list describes the
+    time of the read, so it cannot supply idle times for a different cutoff.
 
     Returns:
         stale_hours: sum over OPEN prs of hours since updatedAt.
@@ -692,14 +705,18 @@ def compute_flow_metrics(
 
     open_prs = list((prs or {}).get("open") or [])
     merged_prs = list((prs or {}).get("merged") or [])
+    cutoff = (prs or {}).get("flow_until")
+    # Compare instants even when the local clock repeats an hour.
+    current = cutoff is None or _parse_iso(cutoff) == now.astimezone(timezone.utc)
+    idle_prs = open_prs if current else []
 
     rotting_cutoff = timedelta(days=7)
     stale_hours = 0.0
     rotting = 0
-    for pr in open_prs:
+    for pr in idle_prs:
         if not isinstance(pr, dict):
             continue
-        updated = _parse_iso(pr.get("updatedAt"))
+        updated = _parse_iso(pr.get("updatedAt", pr.get("updated_at")))
         if updated is None:
             continue
         idle = now - updated
@@ -713,8 +730,8 @@ def compute_flow_metrics(
     for pr in merged_prs:
         if not isinstance(pr, dict):
             continue
-        created = _parse_iso(pr.get("createdAt"))
-        merged = _parse_iso(pr.get("mergedAt"))
+        created = _parse_iso(pr.get("createdAt", pr.get("created_at")))
+        merged = _parse_iso(pr.get("mergedAt", pr.get("merged_at")))
         if created is None or merged is None:
             continue
         delta_hours = (merged - created).total_seconds() / 3600.0
