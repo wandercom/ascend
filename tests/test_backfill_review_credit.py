@@ -1,11 +1,13 @@
 """Historical snapshots credit reviews even when the pull request merged later."""
 
 import json
+import os
 import sys
 from contextlib import closing, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -67,6 +69,8 @@ def pulls(isolated_home: Path, monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         with (
             patch.object(Path, "home", return_value=isolated_home),
             patch.object(sys, "argv", cmd),
+            # Keep the helper's OUTAGE switch local without changing the process environment.
+            patch.object(gh, "os", SimpleNamespace(getenv={}.get)),
             redirect_stdout(StringIO()) as out,
         ):
             gh.main()
@@ -109,6 +113,23 @@ def test_approval_before_a_later_merge(pulls: list[dict]) -> None:
     pulls.append(merged(41, AUG12 + 8 * HOUR, submitted("liri", AUG10 + 14 * HOUR)))
     backfill()
     assert activity() == [("2026-08-10", "liri", 1, 0)]
+
+
+@pytest.mark.parametrize("outage", ["github", "linear"])
+def test_offline_backfill_ignores_inherited_outage(
+    pulls: list[dict], monkeypatch: pytest.MonkeyPatch, outage: str,
+) -> None:
+    monkeypatch.setenv("OUTAGE", outage)
+    pulls.extend([
+        merged(40, AUG11),
+        merged(41, AUG12 + 8 * HOUR, submitted("liri", AUG10 + 14 * HOUR)),
+    ])
+    backfill()
+    assert activity() == [
+        ("2026-08-10", "liri", 1, 0),
+        ("2026-08-11", "writer", 0, 1),
+    ]
+    assert os.environ["OUTAGE"] == outage
 
 
 def test_last_second_review_before_midnight_merge(pulls: list[dict]) -> None:
