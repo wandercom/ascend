@@ -80,10 +80,35 @@ def _api(
     return None
 
 
+class _PaginationError(ValueError):
+    """Slack indicated another page but pagination cannot make progress."""
+
+
+def _next_cursor(result: dict[str, Any], seen_cursors: set[str]) -> str | None:
+    """Follow a new cursor even when Slack omits has_more."""
+    metadata = result.get("response_metadata", {})
+    if not isinstance(metadata, dict):
+        raise _PaginationError("invalid cursor metadata")
+    cursor = metadata.get("next_cursor") or ""
+    if not isinstance(cursor, str):
+        raise _PaginationError("invalid next cursor")
+    if cursor.isspace():
+        raise _PaginationError("whitespace-only next cursor")
+    if not cursor:
+        if result.get("has_more"):
+            raise _PaginationError("has_more with a missing or blank next cursor")
+        return None
+    if cursor in seen_cursors:
+        raise _PaginationError("repeated cursor")
+    seen_cursors.add(cursor)
+    return cursor
+
+
 def resolve_channel_id(token: str, channel_name: str) -> str | None:
-    """Resolve a channel name to its ID."""
+    """Return a matching ID or None. Raise _PaginationError if lookup stalls."""
     clean = channel_name.lstrip("#")
     cursor = None
+    seen_cursors: set[str] = set()
 
     while True:
         params: dict[str, Any] = {
@@ -98,11 +123,16 @@ def resolve_channel_id(token: str, channel_name: str) -> str | None:
         for ch in result.get("channels", []):
             if ch.get("name") == clean:
                 return ch["id"]
-        next_cursor = result.get("response_metadata", {}).get("next_cursor", "")
-        if next_cursor:
-            cursor = next_cursor
-        else:
+        cursor = _next_cursor(result, seen_cursors)
+        if cursor is None:
             return None
+
+
+def _channel_error(channel: str, error: str, count: int = 0) -> dict[str, Any]:
+    return {
+        "error": error, "channel": channel,
+        "message_count": count, "active_threads": 0, "notable": [],
+    }
 
 
 def fetch_channel_activity(
@@ -113,20 +143,21 @@ def fetch_channel_activity(
     Without ``until`` the read is open-ended, as before.
     """
     if not token:
-        return {"error": "SLACK_BOT_TOKEN not set", "channel": channel_name,
-                "message_count": 0, "active_threads": 0, "notable": []}
+        return _channel_error(channel_name, "SLACK_BOT_TOKEN not set")
     if not channel_name:
-        return {"error": "no channel configured", "channel": "",
-                "message_count": 0, "active_threads": 0, "notable": []}
+        return _channel_error("", "no channel configured")
 
-    channel_id = resolve_channel_id(token, channel_name)
+    try:
+        channel_id = resolve_channel_id(token, channel_name)
+    except _PaginationError as exc:
+        return _channel_error(channel_name, f"channel lookup pagination failed: {exc}")
     if not channel_id:
-        return {"error": f"channel not found: #{channel_name}", "channel": channel_name,
-                "message_count": 0, "active_threads": 0, "notable": []}
+        return _channel_error(channel_name, f"channel not found: #{channel_name}")
 
     oldest = str(since.timestamp())
     all_messages: list[dict[str, Any]] = []
     cursor = None
+    seen_cursors: set[str] = set()
 
     while True:
         params: dict[str, Any] = {
@@ -139,13 +170,14 @@ def fetch_channel_activity(
         result = _api(token, "conversations.history", params)
         if result is None or not result.get("ok"):
             error = result.get("error", "unknown") if result else "no response"
-            return {"error": error, "channel": channel_name,
-                    "message_count": len(all_messages), "active_threads": 0, "notable": []}
+            return _channel_error(channel_name, error, len(all_messages))
         all_messages.extend(result.get("messages", []))
-        next_cursor = result.get("response_metadata", {}).get("next_cursor", "")
-        if next_cursor:
-            cursor = next_cursor
-        else:
+        try:
+            cursor = _next_cursor(result, seen_cursors)
+        except _PaginationError as exc:
+            error = f"history pagination failed: {exc}"
+            return _channel_error(channel_name, error, len(all_messages))
+        if cursor is None:
             break
 
     # Slack's bounds are inclusive at both ends; keep the window half-open so a
