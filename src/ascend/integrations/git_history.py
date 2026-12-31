@@ -26,14 +26,17 @@ import signal
 import subprocess
 import threading
 import time
+from itertools import batched
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from pydantic import BaseModel
 
-from ascend.integrations import git_prefetch, github
+from ascend.integrations import git_prefetch
 
-LOG_FORMAT = "%x1e%H%x1f%an%x1f%ae%x1f%s%x1f%aI%x1f%at%x1f%b"
+# Git's text fields and paths cannot contain NUL. The last field, after
+# the body, holds --numstat rows up to the next commit's leading NUL.
+LOG_FORMAT = "%x00%H%x00%an%x00%ae%x00%s%x00%aI%x00%at%x00%b%x00"
 _MAX_DETAIL = 160
 # Time a stopped git gets to remove its lock and temporary files before it is killed.
 _GRACE_SECONDS = 2.0
@@ -165,6 +168,33 @@ def _run(
     return stdout, stderr, proc.returncode
 
 
+def _parse_history(stdout: str) -> list[dict[str, Any]]:
+    """Keep the message intact even when it quotes a complete numstat row."""
+    fields = iter(stdout.split("\x00"))
+    next(fields)  # before the first commit
+    records = []
+    for parts in batched(fields, 8):
+        if len(parts) < 8:
+            break
+        sha, name, email, subject, date, timestamp, body, stats = parts
+        files = []
+        for line in stats.split("\n"):
+            cols = line.split("\t")
+            if len(cols) == 3 and (cols[0].isdigit() or cols[0] == "-"):
+                added = int(cols[0]) if cols[0].isdigit() else 0
+                deleted = int(cols[1]) if cols[1].isdigit() else 0
+                files.append((cols[2], added, deleted))
+        try:
+            ts = int(timestamp)
+        except ValueError:
+            ts = 0
+        records.append({
+            "hash": sha, "author_name": name, "author_email": email,
+            "message": subject, "date": date, "ts": ts, "body": body, "files": files,
+        })
+    return records
+
+
 def read_history(
     repo: Path, since_text: str, limit: int, running: Optional[_Running] = None,
 ) -> HistoryRead:
@@ -191,7 +221,7 @@ def read_history(
         return HistoryRead(
             repo=repo.name, status="failed", reason=f"{repo.name}: git log failed: {detail}",
         )
-    return HistoryRead(repo=repo.name, records=github._parse_commit_records(stdout))
+    return HistoryRead(repo=repo.name, records=_parse_history(stdout))
 
 
 def read_histories(
