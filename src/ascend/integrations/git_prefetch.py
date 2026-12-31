@@ -14,6 +14,7 @@ read.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Callable, Optional
@@ -26,11 +27,37 @@ Run = Callable[[list[str], Optional[str]], tuple[str, str, int]]
 _BATCH = 2000
 _PROMISOR = re.compile(r"^remote\.(.+)\.promisor true$", re.MULTILINE)
 _SUBMODULE = "160000"
+# Discovery accepts any .git file, so bound the read even for a malformed one.
+_MAX_POINTER_BYTES = 1 << 20
+
+
+def _read_git_path(pointer: Path, prefix: bytes = b"") -> Path:
+    """Git records an absolute path or one relative to the file containing it."""
+    with pointer.open("rb") as stream:
+        data = stream.read(_MAX_POINTER_BYTES + 1)
+    if len(data) > _MAX_POINTER_BYTES or not data.startswith(prefix):
+        raise ValueError("invalid Git directory pointer")
+    target = data[len(prefix):].rstrip(b"\r\n")
+    if not target or b"\0" in target:
+        raise ValueError("invalid Git directory path")
+    return pointer.parent / os.fsdecode(target)
 
 
 def is_partial(repo: Path) -> bool:
     """Whether ``repo`` holds packs from a remote that left objects out."""
-    return any((repo / ".git" / "objects" / "pack").glob("*.promisor"))
+    git_dir = repo / ".git"
+    try:
+        if git_dir.is_file():
+            git_dir = _read_git_path(git_dir, b"gitdir: ")
+        # Linked worktrees keep their objects in the shared directory.
+        common = git_dir / "commondir"
+        if common.is_file():
+            git_dir = _read_git_path(common)
+        return any((git_dir / "objects" / "pack").glob("*.promisor"))
+    except TimeoutError:
+        raise
+    except (OSError, ValueError):
+        return False
 
 
 def changed_blobs(raw_log: str) -> list[str]:
