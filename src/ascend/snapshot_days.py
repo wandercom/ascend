@@ -53,13 +53,38 @@ def _merge_availability(markers: list[Any]) -> dict[str, str]:
     return merged
 
 
+def _merge_review_repos(rows: list[Mapping[str, Any]]) -> dict[str, int] | None:
+    """Only choose a home repository when every review can be accounted for."""
+    totals: dict[str, int] | None = None
+    for metrics in rows:
+        repos = metrics.get("review_repos")
+        if repos is None:
+            if metrics.get("reviews_given") or metrics.get("reviews_cross_repo"):
+                return None
+            continue
+        if not isinstance(repos, Mapping):
+            return None
+        if totals is None:
+            totals = {}
+        for name, count in repos.items():
+            if not isinstance(name, str) or type(count) is not int or count < 0:
+                return None
+            totals[name] = totals.get(name, 0) + count
+        if "reviews_given" in metrics and sum(repos.values()) != metrics["reviews_given"]:
+            return None
+    return totals
+
+
 def merge_metrics(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     """Merge the metrics of one day's rows, given oldest first."""
     merged: dict[str, Any] = {}
+    repos = _merge_review_repos(rows)
     for metrics in rows:
         for key, value in metrics.items():
-            if key == "source_availability" or key in _DERIVED:
+            if key in ("source_availability", "review_repos") or key in _DERIVED:
                 continue
+            if key == "reviews_cross_repo" and repos is not None:
+                continue  # Only sum slice counts for days without a complete breakdown.
             if key in READINGS:
                 if value is not None:
                     merged[key] = value  # the latest row that carries it wins
@@ -100,6 +125,9 @@ def merge_metrics(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
         tests = merged.get("test_lines_added") or 0
         authored = (merged.get("prod_lines_added") or 0) + tests
         merged["test_ratio"] = round(tests / authored, 3) if authored else 0.0
+    if repos is not None:
+        merged["review_repos"] = repos
+        merged["reviews_cross_repo"] = sum(repos.values()) - max(repos.values(), default=0)
     if "review_criticality_sum" in merged:
         given = merged.get("reviews_given", 0)
         merged["review_avg_criticality"] = (

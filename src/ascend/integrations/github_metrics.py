@@ -28,7 +28,7 @@ def _blank() -> dict[str, Any]:
         "fixed_by_others": 0, "fixes_others": 0,
         "foundation_files": 0, "files_touched": 0,
         "reviews_cross_repo": 0, "review_avg_criticality": 0.0,
-        "review_criticality_sum": 0.0,
+        "review_criticality_sum": 0.0, "review_repos": {},
         "prs_merged_without_human_approval": 0,
     }
 
@@ -95,6 +95,7 @@ def slice_metrics(read: GithubRead, window: Window) -> dict[str, dict[str, Any]]
         metrics["pr_cycle_p85_hours"] = github._percentile(metrics["pr_cycle_hours"], 85.0)
         repos = review_repos.get(handle)
         if repos:
+            metrics["review_repos"] = dict(repos)
             home = max(repos, key=lambda name: repos[name])
             metrics["reviews_cross_repo"] = sum(n for name, n in repos.items() if name != home)
             metrics["review_avg_criticality"] = round(
@@ -145,6 +146,9 @@ def member_activity(read: GithubRead, window: Window) -> dict[str, dict[str, Any
                 ],
             },
             "coverage_complete": read.status == "complete",
-            **{k: v for k, v in figures[handle].items() if k != "pr_cycle_hours"},
+            **{
+                k: v for k, v in figures[handle].items()
+                if k not in ("pr_cycle_hours", "review_repos")
+            },
         }
     return result
