@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing, suppress
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -40,6 +40,31 @@ def test_add_stores_primary_team(db: sqlite3.Connection, team: str) -> None:
     assert _members(db) == [("Nemi", 17)]
 
 
+@pytest.mark.parametrize(
+    "name, team, expected_id",
+    [
+        ("1.0", "1.0", 2),
+        ("1E0", "1e0", 2),
+        ("1", "1", 1),
+        ("01", "01", 1),
+        ("404", "404", 2),
+        ("Reef", "1.0", 1),
+    ],
+)
+def test_add_numeric_team_name_or_id(
+    db: sqlite3.Connection, name: str, team: str, expected_id: int,
+) -> None:
+    db.executemany(
+        "INSERT INTO teams (id, name) VALUES (?, ?)",
+        [(1, "Cove"), (2, name)],
+    )
+    db.commit()
+
+    result = main(["roster-add", "Nemi", "--team", team])
+    assert result in (None, 0)
+    assert _members(db) == [("Nemi", expected_id)]
+
+
 def test_add_case_insensitive_team_json(
     db: sqlite3.Connection, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -66,9 +91,8 @@ def _rejected_add(
     db: sqlite3.Connection, capsys: pytest.CaptureFixture[str], *args: str,
 ) -> str:
     with patch.object(roster, "cmd_roster_add", wraps=roster.cmd_roster_add) as add:
-        # The CLI can return or exit after printing an error.
-        with suppress(SystemExit):
-            main(["roster", "add", *args])
+        result = main(["roster", "add", *args])
+    assert result == 1
     add.assert_not_called()
     assert _members(db) == []
     out, err = capsys.readouterr()

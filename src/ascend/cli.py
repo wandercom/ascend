@@ -505,18 +505,19 @@ def _rewrite_args(argv: list[str]) -> list[str]:
 
 
 def _resolve_roster_team(team: str) -> int | None:
-    """Prefer an existing ID, then match the full team name ignoring case."""
+    """Try digit-only IDs first, then full names, then SQLite's numeric conversions."""
     from ascend.commands.roster import _get_conn
 
     # Normalize decimal digits like roster member lookups, keeping long IDs as text.
-    candidate = "".join(str(int(digit)) for digit in team) if team.isdecimal() else team
+    decimal_id = "".join(str(int(digit)) for digit in team) if team.isdecimal() else None
     with closing(_get_conn()) as conn:
         return conn.execute(
             """SELECT COALESCE(
                    (SELECT id FROM teams WHERE id = ?),
-                   (SELECT id FROM teams WHERE LOWER(name) = LOWER(?))
+                   (SELECT id FROM teams WHERE LOWER(name) = LOWER(?)),
+                   (SELECT id FROM teams WHERE id = ?)
                )""",
-            (candidate, team),
+            (decimal_id, team, team),
         ).fetchone()[0]
 
 
@@ -576,7 +577,7 @@ def _dispatch(argv: list[str] | None = None) -> int | None:
             if team_id is None:
                 from ascend.commands.team import _render_error
                 _render_error(args, f"team '{args.team}' not found")
-                return
+                return 1
             args.team = team_id
         cmd_roster_add(args)
 
