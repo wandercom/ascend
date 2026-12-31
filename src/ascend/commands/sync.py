@@ -39,19 +39,16 @@ def _resolve_member(member: str, conn: sqlite3.Connection) -> Optional[dict]:
 
 
 def _begin(args: argparse.Namespace) -> sources.SyncRun:
-    """Open the workspace and fix the run. A bad --hours/--since is a usage
-    error: exit 2 before anything is read or stored."""
+    """Report time zone and window errors before opening the database."""
     config = load_config()
-    conn = _get_conn()
     try:
         return sources.start_run(
-            conn, config, hours=getattr(args, "hours", None),
+            _get_conn, config, hours=getattr(args, "hours", None),
             since_text=getattr(args, "since", None),
             member_filter=getattr(args, "member", None),
             resolve_member=_resolve_member,
         )
     except TimeError as exc:
-        conn.close()
         exit_with_error(str(exc))
 
 
