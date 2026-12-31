@@ -132,20 +132,31 @@ class ReportsPanel(Vertical):
         parts.append("| Member | Commits | PRs Merged | Issues | Avg Activity |")
         parts.append("|--------|---------|------------|--------|-----------|")
 
-        from ascend.commands.report import _measured, _performance_activity
+        from ascend.commands.report import _measured, _performance_availability
         from ascend.snapshot_days import member_days
 
         for m in members:
             # One entry per calendar day, however many rows sync stored for it.
             snapshots = member_days(conn, m["id"], from_date, to_date)
-            activity = _performance_activity(snapshots, flags=[])
-            metrics = activity["metrics"]
-            commits = _measured(metrics["commits_count"])
-            prs_merged = _measured(metrics["prs_merged"])
-            issues = _measured(metrics["issues_completed"])
-            avg = _measured(activity["avg_score"])
+            # Team needs Performance's coverage rules but none of its rolling windows.
+            coverage = _performance_availability(snapshots)
+            complete = {
+                source: bool(snapshots) and counts["observed"] == len(snapshots)
+                for source, counts in coverage.items()
+            }
+            commits = prs_merged = issues = avg = None
+            if complete["github"]:
+                commits = sum(s["metrics"]["commits_count"] for s in snapshots)
+                prs_merged = sum(s["metrics"]["prs_merged"] for s in snapshots)
+            if complete["linear"]:
+                issues = sum(s["metrics"]["issues_completed"] for s in snapshots)
+            if all(complete.values()) and all(
+                type(s.get("score")) in (int, float) for s in snapshots
+            ):
+                avg = round(sum(s["score"] for s in snapshots) / len(snapshots), 1)
             parts.append(
-                f"| {m['name']} | {commits} | {prs_merged} | {issues} | {avg} |"
+                f"| {m['name']} | {_measured(commits)} | {_measured(prs_merged)} "
+                f"| {_measured(issues)} | {_measured(avg)} |"
             )
 
         self.query_one("#report-team", Markdown).update("\n".join(parts))

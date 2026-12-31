@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections import defaultdict
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from itertools import batched
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 
-from ascend import clock
-from ascend.db import init_db
+from ascend import clock, config
+from ascend.db import get_connection, init_db
 from ascend.integrations.window_snapshot import blank_metrics
 from ascend.snapshot_days import score_of
 from tests.test_reports import _add_snapshot, isolated_home as isolated_home
@@ -38,7 +40,7 @@ def workspace(isolated_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return isolated_home
 
 
-def _team_rows() -> dict[str, dict[str, str]]:
+def _team_rows(active_tab: str = "tab-team") -> dict[str, dict[str, str]]:
     # Capture the Markdown sent to the Team widget without starting a terminal.
     with patch.dict(sys.modules, {
         "textual.app": Mock(),
@@ -49,7 +51,7 @@ def _team_rows() -> dict[str, dict[str, str]]:
         from ascend.tui.screens.reports import ReportsPanel
 
     widgets = defaultdict(Mock)
-    widgets["#report-tabs"].active = "tab-team"
+    widgets["#report-tabs"].active = active_tab
     panel = ReportsPanel()
     with patch.object(panel, "query_one", lambda selector, *_: widgets[selector], create=True):
         panel.refresh_data()
@@ -173,3 +175,70 @@ def test_team_averages_observed_days_including_zero(workspace: Path) -> None:
     row = _team_rows()["Eli"]
     assert row["Commits"] == "5"
     assert float(row["Avg Activity"]) == 2.5
+
+
+@pytest.mark.parametrize(
+    ("days", "commits", "average"), [(0, "Unknown", "Unknown"), (30, "30", "1.0")],
+)
+def test_dashboard_refresh_reads_config_only_for_report_dates(
+    workspace: Path, days: int, commits: str, average: str,
+) -> None:
+    metrics = blank_metrics({"github": "observed", "linear": "observed"})
+    metrics["commits_count"] = 1
+    today = clock.now().date()
+    dates = [(today - timedelta(days=age)).isoformat() for age in range(1, days + 1)]
+    with closing(get_connection(workspace / "ascend.db")) as conn, conn:
+        conn.execute("UPDATE members SET github = 'ciricode' WHERE id = 3")
+        conn.executemany(
+            "INSERT INTO members (id, name, github) VALUES (?, ?, ?)",
+            [(i, f"Member {i}", f"handle{i}") for i in range(7, 66)],
+        )
+        conn.executemany(
+            """INSERT INTO performance_snapshots (member_id, date, source, metrics, score)
+               SELECT id, ?, 'sync', ?, ? FROM members""",
+            [(day, json.dumps(metrics), score_of(metrics)) for day in dates],
+        )
+
+    with patch.object(config, "load_config", wraps=config.load_config) as load:
+        rows = _team_rows(active_tab="tab-dashboard")
+
+    assert len(rows) == 65
+    assert all(row["Commits"] == commits for row in rows.values())
+    assert all(row["Avg Activity"] == average for row in rows.values())
+    # Only the two ends of the report window need the workspace time zone.
+    assert load.call_count <= 2
+
+
+@pytest.mark.asyncio
+async def test_mounted_team_tab_renders_coverage_in_table_cells(workspace: Path) -> None:
+    from textual.widgets import Static, TabbedContent
+
+    from ascend.tui.app import AscendApp
+
+    _snapshot(workspace, 2, "2026-08-05", commits_count=6, prs_merged=2, linear="unavailable")
+    _snapshot(workspace, 3, "2026-08-05", github="skipped", issues_completed=3)
+    _snapshot(workspace, 4, "2026-08-04", commits_count=4)
+    _snapshot(workspace, 4, "2026-08-05", github="unknown", commits_count=9)
+    _snapshot(workspace, 5, "2026-08-05")
+    metrics = blank_metrics({})
+    del metrics["source_availability"]
+    _add_snapshot(workspace, 6, "2026-08-05", metrics, score_of(metrics))
+
+    app = AscendApp()
+    async with app.run_test(size=(120, 50)) as pilot:
+        await pilot.press("4")
+        tabs = app.query_one("#report-tabs", TabbedContent)
+        assert await pilot.click(tabs.get_tab("tab-team"))
+        await pilot.pause()
+        assert tabs.active == "tab-team"
+        table = app.query_one("#report-team MarkdownTable")
+        cells = [str(cell.render()) for cell in table.query(Static)]
+        assert list(batched(cells, 5)) == [
+            ("Member", "Commits", "PRs Merged", "Issues", "Avg Activity"),
+            ("Ari", "Unknown", "Unknown", "Unknown", "Unknown"),
+            ("Bex", "6", "2", "Unknown", "Unknown"),
+            ("Ciri", "Unknown", "Unknown", "3", "Unknown"),
+            ("Daro", "Unknown", "Unknown", "0", "Unknown"),
+            ("Eli", "0", "0", "0", "0.0"),
+            ("Fara", "Unknown", "Unknown", "Unknown", "Unknown"),
+        ]
