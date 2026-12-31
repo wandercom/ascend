@@ -168,24 +168,34 @@ class ReportsPanel(Vertical):
             return
 
         parts = [f"# Git Report — {from_date} to {to_date}\n"]
-        parts.append("| Member | GitHub | Commits | PRs Opened | PRs Merged |")
-        parts.append("|--------|--------|---------|------------|------------|")
+        parts.append("| Member | GitHub | Commits | Peak Open PRs | PRs Merged |")
+        parts.append("|--------|--------|---------|---------------|------------|")
 
         from ascend.snapshot_days import member_days
         for m in members:
             snapshots = member_days(conn, m["id"], from_date, to_date)
 
             commits = 0
-            prs_opened = 0
             prs_merged = 0
+            open_counts: list[int] = []
             for s in snapshots:
                 met = s["metrics"]
                 commits += met.get("commits_count", 0)
-                prs_opened += met.get("prs_opened") or 0
                 prs_merged += met.get("prs_merged", 0)
 
+                availability = met.get("source_availability")
+                reading = met.get("prs_opened")
+                if (
+                    isinstance(availability, dict)
+                    and availability.get("github") == "observed"
+                    and type(reading) is int
+                    and reading >= 0
+                ):
+                    open_counts.append(reading)
+
+            peak_open_prs = max(open_counts, default="Unknown")
             parts.append(
-                f"| {m['name']} | @{m['github']} | {commits} | {prs_opened} | {prs_merged} |"
+                f"| {m['name']} | @{m['github']} | {commits} | {peak_open_prs} | {prs_merged} |"
             )
 
         self.query_one("#report-git", Markdown).update("\n".join(parts))
