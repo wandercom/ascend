@@ -1092,14 +1092,15 @@ def _human_review_table(profiles: list[dict]) -> str:
 
 def _analysis_profiles(
     conn: sqlite3.Connection, args: argparse.Namespace, days: int,
-) -> list[dict]:
-    """Read all peers and their coverage from the same snapshot during a sync."""
+) -> tuple[list[dict], dict[int, dict]]:
+    """Read the full roster and the profiles to display from a single snapshot."""
     from ascend.analysis.cohorts import cohort_key
+    from ascend.analysis.peer_comparison import _CURRENT_STATUSES
     from ascend.integrations.frameworks import frameworks_report
     from ascend.integrations.github import first_commit_date, tenure_weeks
     from ascend.worktime import day_start, today, workspace_zone
 
-    only_member = getattr(args, "member", None)
+    only_member = (getattr(args, "member", None) or "").lower()
     only_team = getattr(args, "team", None)
     config = load_config()
 
@@ -1113,17 +1114,11 @@ def _analysis_profiles(
 
     if not conn.in_transaction:
         conn.execute("BEGIN")
-    query = "SELECT * FROM members WHERE status = 'active'"
-    members = [dict(r) for r in conn.execute(query).fetchall()]
-    if only_member:
-        ml = only_member.lower()
-        members = [m for m in members if ml in (m.get("name", "") or "").lower()
-                   or ml == str(m.get("id")) or ml == (m.get("github") or "").lower()]
-    if only_team and "team_id" in (members[0] if members else {}):
-        members = [m for m in members if str(m.get("team_id")) == str(only_team)]
 
-    profiles = []
-    for m in members:
+    roster: list[dict] = []
+    visible: dict[int, dict] = {}
+    for row in conn.execute("SELECT * FROM members"):
+        m = dict(row)
         agg = _aggregate_member_metrics(conn, m["id"], days, window=window)
         tw = None
         try:
@@ -1136,7 +1131,8 @@ def _analysis_profiles(
             tw = None
         crit = _member_criticality(conn, m["id"])
         level = _parse_level(m.get("title"))
-        profiles.append({
+        profile = {
+            "member_id": m["id"],
             "member": m["name"],
             "level": level,
             "title": m.get("title"),
@@ -1158,42 +1154,94 @@ def _analysis_profiles(
                 "human_review_rate": agg["human_review_rate"],
             },
             "human_review_rate_reason": agg["human_review_rate_reason"],
-            "frameworks": frameworks_report(_fw_metrics(agg, days), period_days=days),
-        })
+        }
+        # Status is needed for eligibility, but can contain private coaching notes.
+        roster.append({**profile, "status": m.get("status"), "role": m.get("role")})
 
-    return profiles
+        # Current members keep their individual results even when excluded from comparison.
+        if (m.get("status") or "").strip().lower() not in _CURRENT_STATUSES:
+            continue
+        if only_member and not (
+            only_member in (m["name"] or "").lower()
+            or only_member == str(m["id"])
+            or only_member == (m.get("github") or "").lower()
+        ):
+            continue
+        if only_team and "team_id" in m and str(m["team_id"]) != str(only_team):
+            continue
+        profile["frameworks"] = frameworks_report(_fw_metrics(agg, days), period_days=days)
+        visible[m["id"]] = profile
+
+    return roster, visible
+
+
+def _analysis_standings(roster: list[dict], visible: dict[int, dict]) -> dict:
+    """Attach comparisons to the displayed profiles and return full-roster eligibility."""
+    from ascend.analysis.peer_comparison import compare_peers
+
+    # Eligibility is roster-wide. The number measured and any gap depend on the metric.
+    visible_ids = set(visible)
+    scope = {}
+    for dim, key, _ in _ANALYSIS_DIMENSIONS:
+        values = {p["member_id"]: p["metrics"][key] for p in roster}
+        peers = compare_peers(roster, values, visible_ids)
+        if not scope:
+            scope["eligible_member_ids"] = peers["eligible_member_ids"]
+            scope["exclusions"] = peers["exclusions"]
+        for row in peers["comparisons"]:
+            p = visible[row["member_id"]]
+            p["tenure_unknown"] = row["tenure_unknown"]
+            p.setdefault("comparisons", {})[dim] = {
+                "cohort_n": row["cohort_n"], "gap": row["gap"],
+            }
+            if row["z_score"] is not None:
+                p.setdefault("standing", {})[dim] = row["z_score"]
+
+    reasons = {e["member_id"]: e["reason"] for e in scope["exclusions"]}
+    for member_id, p in visible.items():
+        p["comparison_eligible"] = member_id not in reasons
+        p["exclusion_reason"] = reasons.get(member_id)
+    return scope
+
+
+def _peer_comparison_summary(profiles: list[dict], scope: dict) -> str:
+    """Group dimensions with the same measured count and gap for each engineer."""
+    eligible = ", ".join(map(str, scope["eligible_member_ids"])) or "none"
+    lines = [f"Eligible member IDs across the full roster — {eligible}"]
+    for excluded in scope["exclusions"]:
+        name = _analysis_name(excluded["member"])
+        reason = excluded["reason"].replace("_", " ")
+        lines.append(f"- {name} (ID {excluded['member_id']}) — excluded ({reason})")
+
+    lines.append("\nCohort size (n) counts measured members, including the subject when measured.")
+    for p in profiles:
+        name = _analysis_name(p["member"])
+        groups: dict[tuple[int, str | None], list[str]] = {}
+        for dim, comparison in p.get("comparisons", {}).items():
+            gap = comparison["gap"]
+            label = dim.replace("_", " ")
+            if gap is None:
+                label += f" {p['standing'][dim]:+.2f}"
+            groups.setdefault((comparison["cohort_n"], gap), []).append(label)
+        for (n, gap), labels in groups.items():
+            detail = gap.replace("_", " ") if gap else "cohort z"
+            lines.append(
+                f"- {name} (ID {p['member_id']}) — {detail} (n={n}) — {', '.join(labels)}"
+            )
+    return "\n".join(lines)
 
 
 def cmd_report_analysis(args: argparse.Namespace) -> None:
     """Comprehensive analysis for every engineer, with cohort-relative standing (§0.5)."""
-    from ascend.analysis.normalization import cohort_stats, zscore
-
     json_mode = getattr(args, "json", False)
     copy = getattr(args, "copy", False)
     days = getattr(args, "days", None) or 90
     sort_key = getattr(args, "sort", None) or "name"
     with closing(_get_conn()) as conn:
-        profiles = _analysis_profiles(conn, args, days)
+        roster, visible = _analysis_profiles(conn, args, days)
 
-    # Cohort-relative standing: for each dimension, z-score within the member's cohort.
-    with_data = [p for p in profiles if p["has_data"]]
-    by_cohort: dict[str, list] = {}
-    for p in with_data:
-        by_cohort.setdefault(p["cohort"], []).append(p)
-    for _, group in by_cohort.items():
-        for dim, key, lower_bad in _ANALYSIS_DIMENSIONS:
-            measured = [g for g in group if g["metrics"][key] is not None]
-            if key == "human_review_rate" and len(measured) < 2:
-                continue
-            values = [g["metrics"][key] for g in measured]
-            stats = cohort_stats(values)
-            # Summing identical fractions (e.g. three 0.1s) can round the mean
-            # away from the common rate and produce a spurious nonzero spread.
-            if key == "human_review_rate" and len(set(values)) == 1:
-                stats["sd"] = 0.0
-            for g in measured:
-                z = zscore(g["metrics"][key], stats)
-                g.setdefault("standing", {})[dim] = round(z, 2)
+    scope = _analysis_standings(roster, visible)
+    profiles = list(visible.values())
 
     # Sorting is a convenience for the reader; it carries no verdict.
     def _sort_val(p):
@@ -1210,10 +1258,13 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
     result = {
         "period": f"last_{days}d",
         "engineers": profiles,
+        **scope,
         "note": "Comprehensive analysis for every engineer. Metrics shown absolute and "
-                "cohort-relative (z within level/tenure/criticality). catchable-errors is "
-                "not collected (data gap, not proxied). Human review rate is the share of "
-                "merged PRs with human approval observed at collection.",
+                "cohort-relative (z within level/tenure/criticality). cohort_n counts eligible "
+                "members measured for that metric before filtering, including the subject "
+                "when measured. catchable-errors is not collected (data gap, not proxied). "
+                "Human review rate is the share of merged PRs with human approval observed "
+                "at collection.",
     }
     if json_mode:
         render_output(result, json_mode=True, copy=copy)
@@ -1256,8 +1307,12 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
         "Cohort z requires at least two measured rates. Rev above counts reviews given.\n"
     )
     parts.append(_human_review_table(profiles))
+    parts.append("\n## Peer comparisons")
+    parts.append(_peer_comparison_summary(profiles, scope))
+
+    with_data = sum(p["has_data"] for p in profiles)
     parts.append(
-        f"\n{len(with_data)}/{len(profiles)} engineers with data. "
+        f"\n{with_data}/{len(profiles)} engineers with data. "
         "DORA/SPACE/DX Core 4 per engineer available via --json. "
         "Read it however you like — this is analysis, not a verdict."
     )
