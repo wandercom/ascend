@@ -68,14 +68,18 @@ def cmd_roster_list(args: argparse.Namespace) -> None:
         query += " AND status = ?"
         params.append(args.status)
 
-    if getattr(args, "flag", None):
+    if getattr(args, "flag", None) is not None:
         query += " AND id IN (SELECT member_id FROM member_flags WHERE flag = ?)"
         params.append(args.flag)
 
     query += " ORDER BY name"
-    rows = conn.execute(query, params).fetchall()
-    members = [_row_to_member(r, conn) for r in rows]
-    conn.close()
+    try:
+        # Keep member selection and flag reads on the same snapshot.
+        conn.execute("BEGIN")
+        rows = conn.execute(query, params).fetchall()
+        members = [_row_to_member(r, conn) for r in rows]
+    finally:
+        conn.close()
 
     log_operation("roster list", args={"count": len(members)})
 
@@ -265,13 +269,21 @@ def cmd_roster_show(args: argparse.Namespace) -> None:
         render_output("\n".join(lines), copy=getattr(args, "copy", False))
 
 
+def _member_not_found(args: argparse.Namespace) -> None:
+    message = f"member '{args.member}' not found"
+    if getattr(args, "json", False):
+        render_output({"error": message}, json_mode=True)
+    else:
+        render_output(f"Error: {message}")
+
+
 def cmd_roster_flag(args: argparse.Namespace) -> None:
     """Set a flag on a member."""
     conn = _get_conn()
     row = _resolve_member(args.member, conn)
     if not row:
         conn.close()
-        render_output(f"Error: member '{args.member}' not found")
+        _member_not_found(args)
         return
 
     try:
@@ -282,8 +294,8 @@ def cmd_roster_flag(args: argparse.Namespace) -> None:
         conn.commit()
     except sqlite3.IntegrityError:
         pass  # Already flagged
-
-    conn.close()
+    finally:
+        conn.close()
     log_operation("roster flag", args={"member": args.member, "flag": args.flag})
     render_output(f"Flagged {row['name']} as '{args.flag}'", json_mode=getattr(args, "json", False))
 
@@ -294,15 +306,17 @@ def cmd_roster_unflag(args: argparse.Namespace) -> None:
     row = _resolve_member(args.member, conn)
     if not row:
         conn.close()
-        render_output(f"Error: member '{args.member}' not found")
+        _member_not_found(args)
         return
 
-    conn.execute(
-        "DELETE FROM member_flags WHERE member_id = ? AND flag = ?",
-        (row["id"], args.flag),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute(
+            "DELETE FROM member_flags WHERE member_id = ? AND flag = ?",
+            (row["id"], args.flag),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     log_operation("roster unflag", args={"member": args.member, "flag": args.flag})
     render_output(f"Removed '{args.flag}' from {row['name']}", json_mode=getattr(args, "json", False))
 
