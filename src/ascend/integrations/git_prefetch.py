@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import os
 import re
+from concurrent.futures import Future
 from pathlib import Path
+from threading import Thread
 from typing import Callable, Optional
 
 # run(arguments after ``git -C <repository>``, text for stdin) -> stdout, stderr, exit code
@@ -29,6 +31,9 @@ _PROMISOR = re.compile(r"^remote\.(.+)\.promisor true$", re.MULTILINE)
 _SUBMODULE = "160000"
 # Discovery accepts any .git file, so bound the read even for a malformed one.
 _MAX_POINTER_BYTES = 1 << 20
+# Prefetch is the first step under the history deadline. Give the optional
+# lookup less than even the shortest allowed limit (one second).
+_PROBE_SECONDS = 0.5
 
 
 def _read_git_path(pointer: Path, prefix: bytes = b"") -> Path:
@@ -38,6 +43,9 @@ def _read_git_path(pointer: Path, prefix: bytes = b"") -> Path:
     if len(data) > _MAX_POINTER_BYTES or not data.startswith(prefix):
         raise ValueError("invalid Git directory pointer")
     target = data[len(prefix):].rstrip(b"\r\n")
+    if not prefix and data and not target:
+        # Git treats a commondir of just line endings as ".", unlike an empty file.
+        return pointer.parent
     if not target or b"\0" in target:
         raise ValueError("invalid Git directory path")
     return pointer.parent / os.fsdecode(target)
@@ -45,13 +53,35 @@ def _read_git_path(pointer: Path, prefix: bytes = b"") -> Path:
 
 def is_partial(repo: Path) -> bool:
     """Whether ``repo`` holds packs from a remote that left objects out."""
+    result: Future[bool] = Future()
+
+    def probe() -> None:
+        try:
+            result.set_result(_has_promisor_pack(repo))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    # A stalled filesystem must not hold up the timed log or process exit.
+    # Only inspect files here, so a late result can never start a fetch.
+    worker = Thread(target=probe, daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        return False  # No thread available for the optional check.
+    worker.join(timeout=_PROBE_SECONDS)
+    return result.done() and result.result()
+
+
+def _has_promisor_pack(repo: Path) -> bool:
     git_dir = repo / ".git"
     try:
         if git_dir.is_file():
             git_dir = _read_git_path(git_dir, b"gitdir: ")
         # Linked worktrees keep their objects in the shared directory.
         common = git_dir / "commondir"
-        if common.is_file():
+        if common.exists(follow_symlinks=False):
+            if not common.is_file():
+                return False  # Git cannot use a directory or a dangling link.
             git_dir = _read_git_path(common)
         return any((git_dir / "objects" / "pack").glob("*.promisor"))
     except TimeoutError:

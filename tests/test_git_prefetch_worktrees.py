@@ -2,11 +2,13 @@
 
 from itertools import pairwise
 from pathlib import Path
-from unittest.mock import Mock
+from threading import Event, Thread
+from typing import IO
+from unittest.mock import Mock, patch
 
 import pytest
 
-from ascend.integrations import git_prefetch
+from ascend.integrations import git_history, git_prefetch
 
 from .sync_watermark_support import START
 
@@ -106,6 +108,150 @@ def test_relative_commondir_fetches_both_blobs_together(linked: Path) -> None:
     git_prefetch.prefetch(linked, SINCE, git)
     assert len(git.batches) == 1
     assert sorted(git.batches[0]) == missing
+
+
+@pytest.mark.parametrize("common", [b"\n", b"\r\n", b"\r", b"\n\n", b".\n"])
+def test_local_commondir_keeps_batched_fetch(tmp_path: Path, common: bytes) -> None:
+    repo = tmp_path / "reed"
+    git_dir = repo / ".git"
+    promisor(git_dir)
+    (git_dir / "commondir").write_bytes(common)
+    missing = ["b" * 40, "c" * 40]
+    git = RecordingGit(missing)
+    git_prefetch.prefetch(repo, SINCE, git)
+    assert git.batches == [missing]
+
+
+def test_newline_commondir_is_relative_to_pointed_git_directory(tmp_path: Path) -> None:
+    git_dir = tmp_path / "vault" / "reed.git"
+    repo = worktree(tmp_path, git_dir, "")
+    promisor(git_dir)
+    assert git_prefetch.is_partial(repo)
+
+
+@pytest.mark.parametrize("pointer", [".git", "commondir"])
+def test_stalled_pointer_leaves_history_under_its_deadline(linked: Path, pointer: str) -> None:
+    entered = Event()
+    release = Event()
+    finished = Event()
+    original = Path.open
+
+    def stalled_open(path: Path, mode: str) -> IO[bytes]:
+        if path.name == pointer and not entered.is_set():
+            entered.set()
+            release.wait(timeout=5)  # Safety valve if the history reader blocks here.
+            finished.set()
+        return original(path, mode)
+
+    with (
+        patch.object(Path, "open", stalled_open),
+        patch.object(Thread, "join", autospec=True, side_effect=Thread.join) as wait,
+        patch.object(git_history, "time") as clock,
+        patch.object(git_history, "_run", side_effect=TimeoutError) as run,
+    ):
+        clock.monotonic.return_value = 10.0
+        try:
+            history = git_history.read_history(linked, SINCE, limit=1)
+            assert entered.is_set()
+            assert not finished.is_set()
+            worker = wait.call_args.args[0]
+            assert worker.daemon
+            assert 0 < wait.call_args.kwargs["timeout"] < 1
+            # Another caller can still read the same files.
+            assert git_prefetch.is_partial(linked)
+        finally:
+            release.set()
+        worker.join(timeout=5)
+        assert finished.is_set()
+    # A late, successful lookup must not start any extra Git commands.
+    run.assert_called_once()
+    _, command, deadline, _ = run.call_args.args
+    assert "--numstat" in command
+    assert deadline == 11.0
+    assert history.status == "incomplete"
+
+
+def test_unavailable_probe_leaves_normal_history_read(linked: Path) -> None:
+    with (
+        patch("threading.Thread.start", side_effect=RuntimeError("can't start new thread")),
+        patch.object(git_history, "_run", return_value=("", "", 0)) as run,
+    ):
+        history = git_history.read_history(linked, SINCE, limit=1)
+    run.assert_called_once()
+    assert "--numstat" in run.call_args.args[1]
+    assert history.status == "complete"
+
+
+def test_pointer_timeout_reaches_caller(linked: Path) -> None:
+    git = Mock()
+    timeout = TimeoutError("pointer timed out")
+    with patch.object(Path, "open", side_effect=timeout), pytest.raises(TimeoutError) as caught:
+        git_prefetch.prefetch(linked, SINCE, git)
+    assert caught.value is timeout
+    git.assert_not_called()
+
+
+@pytest.mark.parametrize("data", [b"", b"gitdir: \n", b"GITDIR: .\n", b"gitdir: .\0\n"])
+def test_malformed_gitdir_skips_git(tmp_path: Path, data: bytes) -> None:
+    repo = checkout(tmp_path, ".")
+    promisor(repo)
+    (repo / ".git").write_bytes(data)
+    git = Mock()
+    git_prefetch.prefetch(repo, SINCE, git)
+    git.assert_not_called()
+
+
+@pytest.mark.parametrize("data", [b"", b".\0\n"])
+def test_malformed_commondir_skips_git(tmp_path: Path, data: bytes) -> None:
+    git_dir = tmp_path / "vault" / "reed.git"
+    repo = checkout(tmp_path, git_dir)
+    promisor(git_dir)
+    (git_dir / "commondir").write_bytes(data)
+    git = Mock()
+    git_prefetch.prefetch(repo, SINCE, git)
+    git.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["dangling link", "directory"])
+def test_unreadable_commondir_does_not_use_local_pack(tmp_path: Path, kind: str) -> None:
+    git_dir = tmp_path / "vault" / "reed.git"
+    repo = checkout(tmp_path, git_dir)
+    promisor(git_dir)
+    common = git_dir / "commondir"
+    if kind == "dangling link":
+        common.symlink_to("missing")
+    else:
+        common.mkdir()
+    git = Mock()
+    assert not git_prefetch.is_partial(repo)
+    git_prefetch.prefetch(repo, SINCE, git)
+    git.assert_not_called()
+
+
+def test_commondir_link_reads_relative_to_git_directory(tmp_path: Path) -> None:
+    git_dir = tmp_path / "vault" / "reed.git"
+    repo = checkout(tmp_path, git_dir)
+    promisor(git_dir / "shared")
+    pointer = tmp_path / "pointer"
+    pointer.write_bytes(b"shared\r\n")
+    (git_dir / "commondir").symlink_to(pointer)
+    assert git_prefetch.is_partial(repo)
+
+
+@pytest.mark.parametrize("pointer", [".git", "commondir"])
+def test_pointer_size_limit(tmp_path: Path, pointer: str) -> None:
+    git_dir = tmp_path / "vault" / "reed.git"
+    repo = checkout(tmp_path, "../vault/reed.git")
+    promisor(git_dir)
+    path = repo / ".git" if pointer == ".git" else git_dir / "commondir"
+    target = b"gitdir: ../vault/reed.git" if pointer == ".git" else b"."
+    data = target.ljust(1 << 20, b"\n")
+    path.write_bytes(data)
+    assert git_prefetch.is_partial(repo)
+    path.write_bytes(data + b"\n")
+    git = Mock()
+    git_prefetch.prefetch(repo, SINCE, git)
+    git.assert_not_called()
 
 
 def test_absolute_commondir_splits_2001_blobs(tmp_path: Path, many_blobs: list[str]) -> None:
