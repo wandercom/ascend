@@ -2,7 +2,7 @@
 
 from itertools import pairwise
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from typing import IO
 from unittest.mock import Mock, patch
 
@@ -129,23 +129,49 @@ def test_newline_commondir_is_relative_to_pointed_git_directory(tmp_path: Path) 
     assert git_prefetch.is_partial(repo)
 
 
+class ControlledProbe(Thread):
+    """Let the caller proceed at a simulated stall or when the probe finishes."""
+
+    def start(self) -> None:
+        self.ready = Mock(wraps=Event())
+        # Reserve the real join for cleanup after the pointer is released.
+        self.finish = Mock(wraps=super().join)
+        super().start()
+
+    def run(self) -> None:
+        try:
+            super().run()
+        finally:
+            # Also wake the caller if the probe never opens the expected file.
+            self.ready.set()
+
+    def join(self, timeout: float | None = None) -> None:
+        self.ready.wait()
+
+
 @pytest.mark.parametrize("pointer", [".git", "commondir"])
 def test_stalled_pointer_leaves_history_under_its_deadline(linked: Path, pointer: str) -> None:
     entered = Event()
-    release = Event()
+    release = Mock(wraps=Event())
     finished = Event()
     original = Path.open
 
     def stalled_open(path: Path, mode: str) -> IO[bytes]:
         if path.name == pointer and not entered.is_set():
+            worker = current_thread()
+            assert isinstance(worker, ControlledProbe)
             entered.set()
-            release.wait(timeout=5)  # Safety valve if the history reader blocks here.
+            worker.ready.set()
+            release.wait()
             finished.set()
         return original(path, mode)
 
     with (
         patch.object(Path, "open", stalled_open),
-        patch.object(Thread, "join", autospec=True, side_effect=Thread.join) as wait,
+        patch.object(git_prefetch, "Thread", ControlledProbe),
+        patch.object(
+            ControlledProbe, "join", autospec=True, side_effect=ControlledProbe.join,
+        ) as wait,
         patch.object(git_history, "time") as clock,
         patch.object(git_history, "_run", side_effect=TimeoutError) as run,
     ):
@@ -154,6 +180,7 @@ def test_stalled_pointer_leaves_history_under_its_deadline(linked: Path, pointer
             history = git_history.read_history(linked, SINCE, limit=1)
             assert entered.is_set()
             assert not finished.is_set()
+            wait.assert_called_once()
             worker = wait.call_args.args[0]
             assert worker.daemon
             assert 0 < wait.call_args.kwargs["timeout"] < 1
@@ -161,14 +188,45 @@ def test_stalled_pointer_leaves_history_under_its_deadline(linked: Path, pointer
             assert git_prefetch.is_partial(linked)
         finally:
             release.set()
-        worker.join(timeout=5)
+            for call in wait.call_args_list:
+                call.args[0].finish()
         assert finished.is_set()
+        # Neither side of the handoff should advance on a timer.
+        worker.ready.wait.assert_called_once_with()
+        release.wait.assert_called_once_with()
+        worker.finish.assert_called_once_with()
     # A late, successful lookup must not start any extra Git commands.
     run.assert_called_once()
     _, command, deadline, _ = run.call_args.args
     assert "--numstat" in command
     assert deadline == 11.0
     assert history.status == "incomplete"
+
+
+def test_completed_probe_prefetches_before_history(linked: Path) -> None:
+    missing = "b" * 40
+    git = RecordingGit([missing])
+
+    def run(
+        running: object, command: list[str], deadline: float, text_in: str | None,
+    ) -> tuple[str, str, int]:
+        assert command[:3] == ["git", "-C", str(linked)]
+        assert deadline == 11.0
+        if "--numstat" in command:
+            assert git.batches == [[missing]]
+            return "", "", 0
+        return git(command[3:], text_in)
+
+    with (
+        patch.object(git_prefetch, "Thread", ControlledProbe),
+        patch.object(git_history, "time") as clock,
+        patch.object(git_history, "_run", side_effect=run) as commands,
+    ):
+        clock.monotonic.return_value = 10.0
+        history = git_history.read_history(linked, SINCE, limit=1)
+    assert "--numstat" in commands.call_args.args[1]
+    assert history.status == "complete"
+    assert git.batches == [[missing]]
 
 
 def test_unavailable_probe_leaves_normal_history_read(linked: Path) -> None:
