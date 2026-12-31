@@ -33,7 +33,7 @@ from typing import Any, Iterator, Optional
 
 from pydantic import BaseModel
 
-from ascend.integrations import git_prefetch
+from ascend.integrations import codestats, git_prefetch
 
 # Git's text fields and paths cannot contain NUL. The last field, after
 # the body, holds --numstat rows up to the next commit's leading NUL.
@@ -43,6 +43,7 @@ _MAX_DETAIL = 160
 _GRACE_SECONDS = 2.0
 _URL_LOGIN = re.compile(r"(?<=://)[^/@\s]+@")
 _QUOTED_PATH = re.compile(r'"(?:[^"\\]|\\["\\abfnrtv]|\\[0-3][0-7]{2})+"')
+_QUOTED_RENAME = re.compile(rf"{_QUOTED_PATH.pattern} => .+|.+ => {_QUOTED_PATH.pattern}")
 
 
 class HistoryRead(BaseModel):
@@ -171,15 +172,33 @@ def _run(
 
 
 def _numstat_path(path: str) -> str:
-    """Unquote a single Git path, leaving plain paths and rename pairs intact."""
+    """Unquote a single Git path and distinguish it from Git's display labels.
+
+    A literal file can have the same name as a quoted rename or non-UTF-8
+    label. Mark the label's first quote with NUL, which no Git path contains.
+    """
     if not _QUOTED_PATH.fullmatch(path):
+        if '"' in path and _QUOTED_RENAME.fullmatch(path):
+            return path.replace('"', '\x00"', 1)
         return path
     try:
         # Several octal byte escapes can make up one UTF-8 character.
         raw, _ = codecs.escape_decode(path[1:-1].encode("utf-8"))
         return raw.decode("utf-8") if b"\x00" not in raw else path
     except UnicodeError:
-        return path  # Keep Git's spelling for non-UTF-8 filenames.
+        return "\x00" + path
+
+
+def _numstat_key(field: str) -> str:
+    """Use the decoded name for touches and line counts wherever possible."""
+    path = _numstat_path(field)
+    if "\n" in path:
+        # In a filename a newline is an ordinary character. Regex '$' can
+        # match before it and '.' can miss it inside a directory name.
+        key = path.replace("\n", "\x00n")
+        if codestats.classify(path) != codestats.classify(key):
+            return key
+    return path
 
 
 def _parse_history(stdout: str) -> list[dict[str, Any]]:
@@ -197,7 +216,7 @@ def _parse_history(stdout: str) -> list[dict[str, Any]]:
             if len(cols) == 3 and (cols[0].isdigit() or cols[0] == "-"):
                 added = int(cols[0]) if cols[0].isdigit() else 0
                 deleted = int(cols[1]) if cols[1].isdigit() else 0
-                files.append((_numstat_path(cols[2]), added, deleted))
+                files.append((_numstat_key(cols[2]), added, deleted))
         try:
             ts = int(timestamp)
         except ValueError:
