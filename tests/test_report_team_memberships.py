@@ -1,14 +1,15 @@
 """Team and performance reports include each active roster member once."""
 
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from ascend import clock
 from ascend.db import init_db
 from ascend.integrations.window_snapshot import blank_metrics
 from ascend.snapshot_days import score_of
-from ascend.worktime import days_ago
 from tests.test_reports import (
     _add_snapshot,
     _capture,
@@ -16,11 +17,14 @@ from tests.test_reports import (
     isolated_home as isolated_home,
 )
 
+PREVIOUS_DAY = "2026-06-02"
 DAY = "2026-06-03"
 
 
 @pytest.fixture
-def roster(isolated_home: Path) -> Path:
+def roster(isolated_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    (isolated_home / "config.yaml").write_text("timezone: UTC\n")
+    monkeypatch.setattr(clock, "now", lambda: datetime(2026, 6, 3, 12, tzinfo=UTC))
     with closing(init_db(isolated_home / "ascend.db")) as conn:
         conn.executemany(
             "INSERT INTO teams (id, name) VALUES (?, ?)",
@@ -62,10 +66,9 @@ def test_team_primary_member_snapshot_score(
     iri = _capture_json(["roster", "add", "Iri", "--team", "Dune"])
     if flag:
         _capture(["roster", "flag", "Iri", flag])
-    today = days_ago(0)
-    _add_snapshot(roster, iri["id"], today, {"commits_count": 3}, score)
+    _add_snapshot(roster, iri["id"], DAY, {"commits_count": 3}, score)
 
-    args = ["report", "team", "--team", "Dune", "--from", today, "--to", today]
+    args = ["report", "team", "--team", "Dune", "--from", DAY, "--to", DAY]
     data = _capture_json(args)
     assert data["member_count"] == 1
     assert data["total_commits"] == 3
@@ -80,13 +83,12 @@ def test_team_primary_member_snapshot_score(
 
 def test_team_counts_unscored_day_without_changing_performance(roster: Path) -> None:
     iri = _capture_json(["roster", "add", "Iri", "--team", "Dune"])
-    yesterday, today = days_ago(1), days_ago(0)
     metrics = blank_metrics({"github": "observed", "linear": "observed"})
     metrics["commits_count"] = 3
-    _add_snapshot(roster, iri["id"], yesterday, metrics, None)
-    _snapshot(roster, iri["id"], today, commits_count=10, prs_merged=1)
+    _add_snapshot(roster, iri["id"], PREVIOUS_DAY, metrics, None)
+    _snapshot(roster, iri["id"], DAY, commits_count=10, prs_merged=1)
 
-    filters = ["--team", "17", "--from", yesterday, "--to", today]
+    filters = ["--team", "17", "--from", PREVIOUS_DAY, "--to", DAY]
     team = _capture_json(["report", "team", *filters])
     member, = team["members"]
     assert member["snapshots"] == 2
@@ -99,6 +101,33 @@ def test_team_counts_unscored_day_without_changing_performance(roster: Path) -> 
     assert performance["metrics"]["commits_count"] == 13
     assert performance["status"] == "Unknown"
     assert performance["avg_score"] is None
+
+
+@pytest.mark.parametrize(("start", "flag", "initial", "at_cutoff", "after_cutoff"), [
+    (DAY, None, "Active", "Active", "Quiet"),
+    (PREVIOUS_DAY, None, "On Track", "Active", "Quiet"),
+    (PREVIOUS_DAY, "pto", "PTO", "PTO", "PTO"),
+])
+def test_team_status_across_seven_day_cutoff(
+    roster: Path, monkeypatch: pytest.MonkeyPatch, start: str, flag: str | None,
+    initial: str, at_cutoff: str, after_cutoff: str,
+) -> None:
+    iri = _capture_json(["roster", "add", "Iri", "--team", "Dune"])
+    if flag:
+        _capture(["roster", "flag", "Iri", flag])
+    _add_snapshot(roster, iri["id"], PREVIOUS_DAY, {"commits_count": 3}, None)
+    _add_snapshot(roster, iri["id"], DAY, {"commits_count": 10, "prs_merged": 1}, 15.0)
+
+    def status() -> str:
+        data = _capture_json(["report", "team", "--team", "Dune", "--from", start, "--to", DAY])
+        member, = data["members"]
+        return member["status"]
+
+    assert status() == initial
+    monkeypatch.setattr(clock, "now", lambda: datetime(2026, 6, 10, 12, tzinfo=UTC))
+    assert status() == at_cutoff
+    monkeypatch.setattr(clock, "now", lambda: datetime(2026, 6, 11, 12, tzinfo=UTC))
+    assert status() == after_cutoff
 
 
 def test_performance_by_team_id_for_one_day(roster: Path) -> None:
