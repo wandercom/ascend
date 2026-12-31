@@ -28,13 +28,33 @@ def db(isolated_home: Path) -> Iterator[sqlite3.Connection]:
                         '2025-01-02 03:04:05', '2025-01-02 03:04:05');
             INSERT INTO team_members (team_id, member_id, role) VALUES
                 (9, 12, 'lead'), (11, 12, 'member');
+            CREATE TABLE roster_writes (target TEXT NOT NULL);
             """
         )
+        # Count writes in the same transaction, including timestamp-only changes
+        # and row replacements, without reading the clock in any snapshot.
+        for table in ("members", "teams", "team_members"):
+            for event in ("INSERT", "UPDATE", "DELETE"):
+                conn.execute(
+                    f"""CREATE TRIGGER record_{table}_{event} AFTER {event} ON {table}
+                        BEGIN
+                            INSERT INTO roster_writes VALUES ('{table}');
+                        END"""
+                )
         yield conn
 
 
-def _memberships(db: sqlite3.Connection) -> list[dict[str, object]]:
-    return [dict(row) for row in db.execute("SELECT * FROM team_members ORDER BY id")]
+_TableState = tuple[list[dict[str, object]], int]
+
+
+def _table_state(db: sqlite3.Connection, table: str, columns: str) -> _TableState:
+    rows = db.execute(f"SELECT {columns} FROM {table} ORDER BY id")
+    writes = db.execute("SELECT COUNT(*) FROM roster_writes WHERE target = ?", (table,))
+    return [dict(row) for row in rows], writes.fetchone()[0]
+
+
+def _memberships(db: sqlite3.Connection) -> _TableState:
+    return _table_state(db, "team_members", "id, team_id, member_id, role")
 
 
 @pytest.mark.parametrize("team, expected_id", [("Fern", 7), ("3", 3)])
@@ -114,12 +134,59 @@ def test_numeric_ids_round_trip(
     ).fetchone()["name"]
 
 
-def _roster_state(db: sqlite3.Connection) -> tuple[list[dict[str, object]], ...]:
+def _roster_state(db: sqlite3.Connection) -> tuple[_TableState, ...]:
     return (
-        [dict(row) for row in db.execute("SELECT * FROM members ORDER BY id")],
-        [dict(row) for row in db.execute("SELECT * FROM teams ORDER BY id")],
+        _table_state(
+            db,
+            "members",
+            "id, name, email, personal_email, github, slack, phone, title, team_id, status",
+        ),
+        _table_state(db, "teams", "id, name, parent_id, lead_id, description"),
         _memberships(db),
     )
+
+
+@pytest.mark.parametrize(
+    "table, field",
+    [
+        ("team_members", "joined_at"),
+        ("teams", "created_at"),
+        ("teams", "updated_at"),
+        ("members", "created_at"),
+        ("members", "updated_at"),
+    ],
+)
+def test_roster_snapshot_is_independent_of_the_clock(
+    db: sqlite3.Connection, table: str, field: str
+) -> None:
+    # Compare two independent runs of the same setup with different clock values.
+    update = f"UPDATE {table} SET {field} = ?"
+    before = _roster_state(db)
+    db.execute(update, ("2025-01-02 03:04:05",))
+    first = _roster_state(db)
+    assert first != before
+    db.rollback()
+    assert _roster_state(db) == before
+    db.execute(update, ("2025-02-03 04:05:06",))
+    assert _roster_state(db) == first
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        "UPDATE team_members SET role = ? WHERE team_id = 9",
+        "UPDATE teams SET name = ? WHERE id = 7",
+        "UPDATE members SET title = ? WHERE id = 12",
+    ],
+)
+def test_roster_snapshot_distinguishes_roster_values(
+    db: sqlite3.Connection, update: str
+) -> None:
+    db.execute(update, ("Ivy",))
+    first = _roster_state(db)
+    db.rollback()
+    db.execute(update, ("Reed",))
+    assert _roster_state(db) != first
 
 
 def _check_rejection(
