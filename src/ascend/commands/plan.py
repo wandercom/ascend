@@ -335,6 +335,7 @@ def cmd_plan_pip_show(args: argparse.Namespace) -> None:
     """Show PIP status for a member."""
     conn = _get_conn()
     json_mode = getattr(args, "json", False)
+    copy = getattr(args, "copy", False)
 
     m = _resolve_member(args.member, conn)
     if not m:
@@ -371,7 +372,7 @@ def cmd_plan_pip_show(args: argparse.Namespace) -> None:
     log_operation("plan pip show", args={"member": args.member})
 
     if json_mode:
-        render_output(result, json_mode=True)
+        render_output(result, json_mode=True, copy=copy)
     else:
         parts = [f"# PIP Status — {m['name']}\n"]
         parts.append(f"**PIP Flag:** {'Yes' if has_pip else 'No'}")
@@ -386,7 +387,7 @@ def cmd_plan_pip_show(args: argparse.Namespace) -> None:
             parts.append(format_table(headers, rows_data))
         else:
             parts.append("No PIP criteria found.")
-        render_output("\n".join(parts))
+        render_output("\n".join(parts), copy=copy)
 
 
 # ---- Plan: Career ----

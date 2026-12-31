@@ -228,6 +228,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # -- report delivery --
     p = sub.add_parser("report-delivery", help="Report verified outcomes from offline evidence")
     p.add_argument("--evidence", required=True, metavar="PATH", help="Delivery evidence JSON file")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.add_argument("--copy", action="store_true", help="Copy to clipboard")
 
     # -- report performance --
     p = sub.add_parser("report-performance", help="Individual performance report")
@@ -346,6 +348,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("plan-pip-show", help="Show PIP status")
     p.add_argument("member", help="Member name, github, or ID")
     p.add_argument("--json", action="store_true", help="JSON output")
+    p.add_argument("--copy", action="store_true", help="Copy to clipboard")
 
     # -- plan career --
     p = sub.add_parser("plan-career", help="Career development plan")
