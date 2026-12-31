@@ -10,12 +10,20 @@ from typing import Any, Iterable, Mapping
 from .cohorts import cohort_key
 from .normalization import cohort_stats, zscore
 
+# The roster importer records coaching states in the same field as "active".
+_CURRENT_STATUSES = {"active", "pip", "needs_attention"}
+_DEPARTED_STATUSES = {
+    "departed", "inactive", "left", "offboarded", "resigned", "terminated",
+}
+
 _EXCLUDED_ROLES = {
     "engineering_manager": (
-        r"\b(em|eng(ineering)? (manager|mgr)|"
-        r"(manager|mgr) (of )?(software )?engineering)\b"
+        r"\b(em|(eng(ineering)?|software development) (manager|mgr)|"
+        r"(manager|mgr) (of )?((software )?engineering|software development))\b"
     ),
-    "product_manager": r"\b(pm|product (manager|mgr))\b",
+    "product_manager": (
+        r"\b(pm|product (manager|mgr)|(manager|mgr) (of )?product)\b"
+    ),
     "qa": r"\b(qa|quality assurance)\b",
     "intern": r"\b(intern|internship)\b",
 }
@@ -23,7 +31,7 @@ _EXCLUDED_ROLES = {
 
 def _exclusion_reason(profile: Mapping[str, Any]) -> str | None:
     status = (profile.get("status") or "").strip().lower()
-    if status in {"departed", "inactive", "left", "terminated", "offboarded"}:
+    if status in _DEPARTED_STATUSES:
         return "departed"
 
     # Match whole words in free-text job titles, including "QA" and "PM" but
@@ -41,6 +49,8 @@ def _exclusion_reason(profile: Mapping[str, Any]) -> str | None:
         return "missing_title_or_role"
     if not status or status == "unknown":
         return "missing_status"
+    if status not in _CURRENT_STATUSES:
+        return "unrecognized_status"
     return None
 
 
@@ -85,8 +95,12 @@ def compare_peers(
 
     Supply the full roster. Each profile needs a unique integer ``member_id``
     (or ``id``), a job ``title`` or ``role``, and ``status``. Missing or duplicate
-    IDs raise ValueError. Missing role or status is recorded in ``exclusions``.
+    IDs raise ValueError. Only active, pip and needs_attention are current
+    statuses. Missing roles and missing or unrecognized statuses are recorded
+    in ``exclusions``.
     The cohort key uses ``level``, ``tenure_weeks`` and ``criticality`` as supplied.
+    Unknown tenure still groups with ramping peers but is marked separately
+    by ``tenure_unknown`` so the comparison gap remains available for the metric.
 
     Pass observed values keyed by ID. An absent value, None, a boolean, a
     non-finite number or ``has_data=False`` means unmeasured. Zero counts.
@@ -118,15 +132,21 @@ def compare_peers(
             exclusions.append({**member, "reason": reason})
             continue
 
+        tenure_weeks = profile.get("tenure_weeks")
         key = cohort_key(
             profile.get("level"),
-            profile.get("tenure_weeks"),
+            tenure_weeks,
             profile.get("criticality"),
         )
         value = None
         if profile.get("has_data", True):
             value = _measurement(values.get(member_id))
-        eligible[member_id] = {**member, "cohort_key": key, "value": value}
+        eligible[member_id] = {
+            **member,
+            "cohort_key": key,
+            "tenure_unknown": tenure_weeks is None,
+            "value": value,
+        }
         measured = cohorts.setdefault(key, {})
         if value is not None:
             measured[member_id] = value
