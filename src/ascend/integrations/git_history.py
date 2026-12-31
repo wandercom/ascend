@@ -19,6 +19,7 @@ thread and the outcome cannot depend on which read finished first.
 
 from __future__ import annotations
 
+import codecs
 import concurrent.futures
 import os
 import re
@@ -41,6 +42,7 @@ _MAX_DETAIL = 160
 # Time a stopped git gets to remove its lock and temporary files before it is killed.
 _GRACE_SECONDS = 2.0
 _URL_LOGIN = re.compile(r"(?<=://)[^/@\s]+@")
+_QUOTED_PATH = re.compile(r'"(?:[^"\\]|\\["\\abfnrtv]|\\[0-3][0-7]{2})+"')
 
 
 class HistoryRead(BaseModel):
@@ -168,6 +170,18 @@ def _run(
     return stdout, stderr, proc.returncode
 
 
+def _numstat_path(path: str) -> str:
+    """Unquote a single Git path, leaving plain paths and rename pairs intact."""
+    if not _QUOTED_PATH.fullmatch(path):
+        return path
+    try:
+        # Several octal byte escapes can make up one UTF-8 character.
+        raw, _ = codecs.escape_decode(path[1:-1].encode("utf-8"))
+        return raw.decode("utf-8") if b"\x00" not in raw else path
+    except UnicodeError:
+        return path  # Keep Git's spelling for non-UTF-8 filenames.
+
+
 def _parse_history(stdout: str) -> list[dict[str, Any]]:
     """Keep the message intact even when it quotes a complete numstat row."""
     fields = iter(stdout.split("\x00"))
@@ -183,7 +197,7 @@ def _parse_history(stdout: str) -> list[dict[str, Any]]:
             if len(cols) == 3 and (cols[0].isdigit() or cols[0] == "-"):
                 added = int(cols[0]) if cols[0].isdigit() else 0
                 deleted = int(cols[1]) if cols[1].isdigit() else 0
-                files.append((cols[2], added, deleted))
+                files.append((_numstat_path(cols[2]), added, deleted))
         try:
             ts = int(timestamp)
         except ValueError:
