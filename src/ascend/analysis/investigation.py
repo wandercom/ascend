@@ -25,8 +25,13 @@ The module is self-sufficient about its own tables via the idempotent
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+from calendar import timegm
+from decimal import Decimal, localcontext
 from typing import Any, Optional
+
+from ascend.worktime import parse_instant
 
 __all__ = [
     "ensure_tables",
@@ -331,43 +336,90 @@ def list_violations(conn: sqlite3.Connection) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+# fromisoformat accepts arbitrary date/time separators and normalizes invalid
+# offset minutes. Keep those inputs on the audit's original text filter.
+_AUDIT_TIMESTAMP = re.compile(
+    r"""
+    (\d{4}-\d{2}-\d{2} | \d{8} | \d{4}-?W\d{2}(?:-?\d)?)
+    (?:
+        ([ Tt]\d{2}(?::?\d{2}){0,2}) (?:[.,](\d+))?
+        (?:[Zz] | ([+-]\d{2}(?::?[0-5]\d){0,2}) (?:[.,](\d+))?)?
+    )?
+    """,
+    re.ASCII | re.VERBOSE,
+)
+
+
+def _audit_instant(text: Optional[str]) -> Optional[Decimal]:
+    """Return exact UTC seconds for a flag time or cutoff."""
+    if not isinstance(text, str):
+        return None
+    match = _AUDIT_TIMESTAMP.fullmatch(text.strip())
+    if match is None:
+        return None
+
+    # Leave fractions out of datetime, which truncates them to microseconds.
+    day, clock, fraction, offset, offset_fraction = match.groups("")
+    try:
+        instant = parse_instant(day + clock + offset)
+    except OverflowError:  # Applying the offset can exceed datetime's range.
+        return None
+    if instant is None:
+        return None
+
+    seconds = Decimal(timegm(instant.utctimetuple()))
+    if not fraction and not offset_fraction:
+        return seconds
+    # Unix seconds need at most 12 whole digits for a four-digit year.
+    with localcontext(prec=12 + max(len(fraction), len(offset_fraction))):
+        if fraction:
+            seconds += Decimal("0." + fraction)
+        if offset_fraction:
+            seconds -= Decimal(offset[0] + "0." + offset_fraction)
+        return seconds
+
+
 def misfire_audit(
     conn: sqlite3.Connection, *, since: Optional[str] = None
 ) -> dict:
     """Compute the §9 misfire audit over investigated flags.
 
-    For each dimension, count the investigated flags whose verdict was
-    ``'misfire'`` against the total investigated, derive the ``misfire_rate``,
-    and recommend ``'demote_to_investigation_only'`` when the rate exceeds the
-    ~30% threshold (§9). A dimension that cannot get below the threshold does
-    not belong in the weighting.
+    Count each flag once using the verdict with the highest investigation id.
+    Recommend ``'demote_to_investigation_only'`` when a dimension's
+    ``misfire_rate`` exceeds the 30% threshold (§9).
 
     ``since`` optionally restricts the audit to flags created on/after the given
-    ISO timestamp (``flags.created_at >= since``).
+    ISO timestamp. Dates start at midnight UTC and offset-free times are UTC.
+    Non-ISO cutoffs such as a year prefix retain SQLite's text comparison.
 
     Returns a dict with ``threshold``, per-``dimensions`` breakdown, and an
     ``overall`` summary.
     """
-    params: list[Any] = []
-    where = "WHERE i.verdict IS NOT NULL"
-    if since is not None:
-        where += " AND f.created_at >= ?"
-        params.append(since)
-
+    cutoff = _audit_instant(since)
     rows = conn.execute(
-        f"""
-        SELECT f.dimension AS dimension, i.verdict AS verdict
+        """
+        SELECT f.dimension AS dimension, i.verdict AS verdict,
+               f.created_at AS created_at
         FROM investigations i
         JOIN flags f ON f.id = i.flag_id
-        {where}
+        WHERE i.id IN (
+            SELECT MAX(id) FROM investigations
+            WHERE verdict IS NOT NULL
+            GROUP BY flag_id
+        )
+          AND (:raw_since IS NULL OR f.created_at >= :raw_since)
         """,
-        params,
-    ).fetchall()
+        {"raw_since": since if cutoff is None else None},
+    )
 
     per_dim: dict[str, dict[str, int]] = {}
     total_investigated = 0
     total_misfires = 0
     for r in rows:
+        if cutoff is not None:
+            created_at = _audit_instant(r["created_at"])
+            if created_at is None or created_at < cutoff:
+                continue
         dim = r["dimension"]
         verdict = r["verdict"]
         bucket = per_dim.setdefault(dim, {"investigated": 0, "misfires": 0})
