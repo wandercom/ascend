@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import math
 import sys
-from contextlib import closing
+from contextlib import closing, nullcontext, redirect_stdout
+from io import StringIO
+from threading import RLock
 
 from ascend import __version__
 
 
+_CONFIG_SHOW_LOCK = RLock()
 _SINCE_HELP = (
     "Start the window at TIME: an ISO date (2026-12-01, start of that day in the "
     "workspace time zone) or an ISO date-time (2026-12-01T08:00:00Z). Not with --hours."
@@ -43,6 +46,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # -- config show --
     p = sub.add_parser("config-show", help="Show configuration")
     p.add_argument("--json", action="store_true", help="JSON output")
+    p.add_argument("--copy", action="store_true", help="Copy to clipboard")
 
     # -- config set --
     p = sub.add_parser("config-set", help="Set a configuration value")
@@ -560,7 +564,18 @@ def _dispatch(argv: list[str] | None = None) -> int | None:
 
     elif args.command == "config-show":
         from ascend.commands.init import cmd_config_show
-        cmd_config_show(args)
+        from ascend.output import copy_to_clipboard, print_report
+
+        # Keep concurrent config shows out of each other's stdout capture.
+        with _CONFIG_SHOW_LOCK:
+            capture = redirect_stdout(StringIO()) if args.copy else nullcontext()
+            with capture as output:
+                cmd_config_show(args)
+            if output is None:
+                return
+            text = output.getvalue().removesuffix("\n")
+            print_report(text, use_color=False if args.json else None)
+        copy_to_clipboard(text)
 
     elif args.command == "config-set":
         from ascend.commands.init import cmd_config_set
