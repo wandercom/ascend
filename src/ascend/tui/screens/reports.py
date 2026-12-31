@@ -132,23 +132,18 @@ class ReportsPanel(Vertical):
         parts.append("| Member | Commits | PRs Merged | Issues | Avg Activity |")
         parts.append("|--------|---------|------------|--------|-----------|")
 
+        from ascend.commands.report import _measured, _performance_activity
         from ascend.snapshot_days import member_days
+
         for m in members:
             # One entry per calendar day, however many rows sync stored for it.
             snapshots = member_days(conn, m["id"], from_date, to_date)
-
-            commits = 0
-            prs_merged = 0
-            issues = 0
-            scores = []
-            for s in snapshots:
-                met = s["metrics"]
-                commits += met.get("commits_count", 0)
-                prs_merged += met.get("prs_merged", 0)
-                issues += met.get("issues_completed", 0)
-                scores.append(s["score"] or 0)
-
-            avg = round(sum(scores) / len(scores), 1) if scores else 0
+            activity = _performance_activity(snapshots, flags=[])
+            metrics = activity["metrics"]
+            commits = _measured(metrics["commits_count"])
+            prs_merged = _measured(metrics["prs_merged"])
+            issues = _measured(metrics["issues_completed"])
+            avg = _measured(activity["avg_score"])
             parts.append(
                 f"| {m['name']} | {commits} | {prs_merged} | {issues} | {avg} |"
             )
