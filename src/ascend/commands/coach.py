@@ -643,6 +643,44 @@ def _member_criticality(conn: sqlite3.Connection, member_id: int) -> Optional[st
     return None
 
 
+def _analysis_days(
+    conn: sqlite3.Connection, member_id: int, from_date: str,
+) -> tuple[list[dict], int | None, str | None]:
+    """Return daily snapshots, the unapproved total if known, and any merge coverage gap."""
+    from ascend.snapshot_days import _parsed, merge_days
+
+    # Check each slice before collapsing days. One slice's counter can otherwise
+    # hide a missing counter on another slice of the same day (§10.3).
+    snapshots = []
+    unapproved: int | None = 0
+    gap = None
+    for row in conn.execute(
+        """SELECT id, date, source, metrics, score FROM performance_snapshots
+           WHERE member_id = ? AND date >= ? ORDER BY date, id""",
+        (member_id, from_date),
+    ):
+        metrics = _parsed(row["metrics"])
+        merged = metrics.get("prs_merged")
+        without = metrics.pop("prs_merged_without_human_approval", None)
+        sources = metrics.get("source_availability")
+        if not isinstance(sources, dict) or sources.get("github") != "observed":
+            gap = "GitHub approval evidence missing or unobserved"
+        elif type(merged) is not int or merged < 0:
+            gap = gap or "missing or invalid merge count"
+        elif type(without) is not int or not 0 <= without <= merged:
+            unapproved = None
+        elif unapproved is not None:
+            unapproved += without
+        # A null or nonnumeric counter cannot be added to a later slice.
+        if not isinstance(merged, (int, float)):
+            metrics.pop("prs_merged", None)
+        snapshots.append({**row, "metrics": metrics})
+
+    if not snapshots:
+        return [], None, "no snapshot data in window"
+    return merge_days(snapshots), None if gap else unapproved, gap
+
+
 def _aggregate_member_metrics(conn: sqlite3.Connection, member_id: int, days: int) -> dict:
     """Aggregate a member's snapshots over the window into one metrics dict.
 
@@ -653,12 +691,11 @@ def _aggregate_member_metrics(conn: sqlite3.Connection, member_id: int, days: in
     ``days - 1`` days before it, by the one clock in the workspace time zone.
     A member's rows for one day are read as one day.
     """
-    from ascend.snapshot_days import member_days
     from ascend.worktime import days_ago
 
-    rows = member_days(conn, member_id, days_ago(days - 1, load_config()))
+    rows, unapproved, gap = _analysis_days(conn, member_id, days_ago(days - 1, load_config()))
 
-    agg = {
+    agg: dict[str, Any] = {
         "reopened": 0, "prs_merged": 0, "commits": 0, "reviews_given": 0,
         "coauthored_commits": 0, "issues_completed": 0,
     }
@@ -679,6 +716,17 @@ def _aggregate_member_metrics(conn: sqlite3.Connection, member_id: int, days: in
             stale_vals.append(float(m["stale_hours"]))
         if m.get("bug_share"):
             bug_vals.append(float(m["bug_share"]))
+
+    merged = agg["prs_merged"]
+    if gap is None and not merged:
+        gap = "no merges in window"
+    if gap is None and unapproved is None:
+        gap = "missing or invalid human approval counts"
+    approved = merged - unapproved if unapproved is not None else None
+    agg["prs_merged_with_human_approval"] = approved
+    agg["prs_merged_without_human_approval"] = unapproved
+    agg["human_review_rate"] = approved / merged if approved is not None and merged else None
+    agg["human_review_rate_reason"] = gap
 
     weeks = max(days / 7.0, 1e-9)
     agg["merges_per_week"] = agg["prs_merged"] / weeks
@@ -927,6 +975,7 @@ def cmd_coach_audit(args: argparse.Namespace) -> None:
 _ANALYSIS_DIMENSIONS = [
     ("merges_per_week", "merges_per_week", False),
     ("reviews_given", "reviews_given", False),
+    ("human_review_rate", "human_review_rate", False),
     ("reopened", "reopened", True),
     ("bug_share", "bug_share", True),
     ("stale_hours", "stale_hours", True),
@@ -948,6 +997,36 @@ def _fw_metrics(agg: dict, days: int) -> dict:
         "pr_cycle_p85_hours": agg.get("pr_cycle_p85_hours", 0.0),
         "period_days": days,
     }
+
+
+def _human_review_table(profiles: list[dict]) -> str:
+    """Show the observed approval breakdown separately from reviews given."""
+    rows = []
+    for p in profiles:
+        metrics = p["metrics"]
+        merged = metrics["prs_merged"]
+        approved = metrics["prs_merged_with_human_approval"]
+        unapproved = metrics["prs_merged_without_human_approval"]
+        rate = metrics["human_review_rate"]
+        if rate is None:
+            display = f"unavailable ({p['human_review_rate_reason']})"
+        elif approved and rate < 0.01:
+            display = "<1%"
+        elif unapproved and rate > 0.99:
+            display = ">99%"
+        else:
+            display = f"{rate:.0%}"
+        rows.append([
+            p["member"][:21],
+            str(merged) if merged or approved is not None else "—",
+            str(approved) if approved is not None else "—",
+            str(unapproved) if unapproved is not None else "—",
+            f"{p['standing']['human_review_rate']:+.2f}" if rate is not None else "—",
+            display,
+        ])
+    return format_table(
+        ["Engineer", "Merged", "Approved", "Unapproved", "Cohort z", "Rate"], rows,
+    )
 
 
 def cmd_report_analysis(args: argparse.Namespace) -> None:
@@ -1006,7 +1085,11 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
                 "pr_cycle_p85_hours": agg.get("pr_cycle_p85_hours", 0.0),
                 "commits": agg.get("commits", 0),
                 "prs_merged": agg.get("prs_merged", 0),
+                "prs_merged_with_human_approval": agg["prs_merged_with_human_approval"],
+                "prs_merged_without_human_approval": agg["prs_merged_without_human_approval"],
+                "human_review_rate": agg["human_review_rate"],
             },
+            "human_review_rate_reason": agg["human_review_rate_reason"],
             "frameworks": frameworks_report(_fw_metrics(agg, days), period_days=days),
         })
 
@@ -1017,9 +1100,15 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
         by_cohort.setdefault(p["cohort"], []).append(p)
     for _, group in by_cohort.items():
         for dim, key, lower_bad in _ANALYSIS_DIMENSIONS:
-            stats = cohort_stats([g["metrics"].get(key, 0.0) for g in group])
-            for g in group:
-                z = zscore(g["metrics"].get(key, 0.0), stats)
+            measured = [g for g in group if g["metrics"][key] is not None]
+            values = [g["metrics"][key] for g in measured]
+            stats = cohort_stats(values)
+            # Summing identical fractions (e.g. three 0.1s) can round the mean
+            # away from the common rate and produce a spurious nonzero spread.
+            if key == "human_review_rate" and len(set(values)) == 1:
+                stats["sd"] = 0.0
+            for g in measured:
+                z = zscore(g["metrics"][key], stats)
                 g.setdefault("standing", {})[dim] = round(z, 2)
 
     # Sorting is a convenience for the reader; it carries no verdict.
@@ -1027,7 +1116,8 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
         if sort_key in ("name",):
             return (p["member"] or "").lower()
         if sort_key in p["metrics"]:
-            return -float(p["metrics"][sort_key])
+            value = p["metrics"][sort_key]
+            return -value if value is not None else float("inf")
         return (p["member"] or "").lower()
     profiles.sort(key=_sort_val)
 
@@ -1039,7 +1129,8 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
         "engineers": profiles,
         "note": "Comprehensive analysis for every engineer. Metrics shown absolute and "
                 "cohort-relative (z within level/tenure/criticality). catchable-errors is "
-                "not collected (data gap, not proxied).",
+                "not collected (data gap, not proxied). Human review rate is the share of "
+                "merged PRs with human approval observed at collection.",
     }
     if json_mode:
         render_output(result, json_mode=True, copy=copy)
@@ -1074,6 +1165,12 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
             f"{mark('stale_hours', mk['stale_hours'], '{:.0f}'):>7}"
             f"{mark('pr_cycle_p85_hours', mk['pr_cycle_p85_hours'], '{:.0f}'):>7}"
         )
+    parts.append("\n## Human review rate")
+    parts.append(
+        "Share of merged PRs with human approval observed at collection. "
+        "Cohort z uses measured rates only. Rev above counts reviews given.\n"
+    )
+    parts.append(_human_review_table(profiles))
     parts.append(
         f"\n{len(with_data)}/{len(profiles)} engineers with data. "
         "DORA/SPACE/DX Core 4 per engineer available via --json. "
