@@ -8,6 +8,8 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from ascend import clock, config
 from ascend.db import init_db
 from ascend.integrations import git_history, github
@@ -18,6 +20,7 @@ from tests.test_reports import _capture_json, isolated_home as isolated_home
 from tests.test_sync_watermark_backfill import rows
 
 from .sync_watermark_support import HOUR, START, source
+from .sync_watermark_support.gh import matches
 
 SLUG = "sample/fern"
 WINDOW = Window(since=START, until=START + timedelta(minutes=2))
@@ -26,8 +29,8 @@ MERGE_TIME = r"merged[_ ]?at|merge.*(?:time|date)|timestamp"
 
 
 @contextmanager
-def replies(*outputs: str) -> Iterator[list[tuple[str, str]]]:
-    """Only the supplied gh calls have special output. Other reads succeed with []."""
+def replies(*outputs: str | list[dict]) -> Iterator[list[tuple[str, str]]]:
+    """Return raw replies or filter and cap a list of pulls in gh result order."""
     pending = iter(outputs)
     calls = []
 
@@ -40,7 +43,13 @@ def replies(*outputs: str) -> Iterator[list[tuple[str, str]]]:
         state = cmd[cmd.index("--state") + 1]
         search = cmd[cmd.index("--search") + 1] if "--search" in cmd else ""
         calls.append((state, search))
-        return next(pending, "[]"), "", 0
+        output = next(pending, "[]")
+        if isinstance(output, list):
+            assert state == "merged"
+            assert search.startswith("merged:")
+            limit = int(cmd[cmd.index("--limit") + 1])
+            output = json.dumps([row for row in output if matches(row, search)][:limit])
+        return output, "", 0
 
     with patch.object(github, "_run_cmd", run):
         yield calls
@@ -113,19 +122,48 @@ def test_impossible_merge_date_fails_the_read() -> None:
     assert_failed(result, MERGE_TIME)
 
 
+@pytest.mark.parametrize("stamp", [
+    "2026-12-04", " 20261204 ", "2026-W49-5", "2026-12-04Z", "2026-12-04+01:00",
+])
+def test_date_without_a_merge_time_fails_the_read(stamp: str) -> None:
+    row = merged(34)
+    row["mergedAt"] = stamp
+    with replies(json.dumps([merged(30), row])):
+        result = read_pull_requests(SLUG, WINDOW, WINDOW.until)
+    assert_failed(result, MERGE_TIME)
+
+
+@pytest.mark.parametrize("stamp", [
+    "2026-12-04T00:00:00Z", "2026-12-04 18:00:00", " 2026-12-04t13:00:00.123-05:00 ",
+    "20261204T180000Z", "2026-W49-5T18:00+00:00",
+])
+def test_explicit_merge_time_is_preserved(stamp: str) -> None:
+    window = Window(since=START.replace(hour=0), until=WINDOW.until)
+    row = merged(34)
+    row["createdAt"] = (window.since - HOUR).isoformat()
+    row["mergedAt"] = stamp
+    row["closedAt"] = stamp
+    with replies(json.dumps([row]), "[]"):
+        result = read_pull_requests(SLUG, window, window.until)
+    assert result.status == "complete", result.reason
+    assert result.merged == [row]
+
+
 def test_blank_half_fails_the_whole_capped_read() -> None:
     capped = [merged(n) for n in range(1, 101)]
-    with replies(json.dumps(capped), "", json.dumps(capped[60:])) as calls:
+    with replies(capped, "", capped) as calls:
         result = read_pull_requests(SLUG, WINDOW, WINDOW.until)
     assert [state for state, _ in calls[:2]] == ["merged", "merged"]
     assert calls[0][1] != calls[1][1]
     assert_failed(result, BLANK)
 
 
-def test_complete_halves_recover_merges_beyond_the_cap() -> None:
-    # Pull n merged n seconds into the window. The first half includes second 60.
-    pulls = [merged(n) for n in range(1, 102)]
-    with replies(json.dumps(pulls[1:]), json.dumps(pulls[:60]), json.dumps(pulls[60:]), "[]"):
+@pytest.mark.parametrize("omitted", [1, 60, 61])
+def test_complete_halves_recover_merges_beyond_the_cap(omitted: int) -> None:
+    # Only a retry covering the omitted second can recover the 101st result.
+    pulls = [merged(n) for n in range(1, 102) if n != omitted]
+    pulls.append(merged(omitted))
+    with replies(pulls, pulls, pulls, "[]"):
         result = read_pull_requests(SLUG, WINDOW, WINDOW.until)
     assert result.status == "complete", result.reason
     assert sorted(row["number"] for row in result.merged) == list(range(1, 102))
@@ -141,6 +179,16 @@ def test_open_pull_needs_no_merge_time() -> None:
 
 
 def test_blank_reply_preserves_watermarks_and_snapshots(isolated_home: Path) -> None:
+    assert_preserves_watermarks_and_snapshots(isolated_home, "")
+
+
+def test_date_only_reply_preserves_watermarks_and_snapshots(isolated_home: Path) -> None:
+    row = merged(34)
+    row["mergedAt"] = START.date().isoformat()
+    assert_preserves_watermarks_and_snapshots(isolated_home, json.dumps([row]))
+
+
+def assert_preserves_watermarks_and_snapshots(isolated_home: Path, reply: str) -> None:
     repos = isolated_home / "repos"
     (repos / "fern" / ".git").mkdir(parents=True)
     config.save_config(config.AscendConfig(
@@ -162,7 +210,7 @@ def test_blank_reply_preserves_watermarks_and_snapshots(isolated_home: Path) -> 
         before = rows(conn)
         assert len(before) == 1
 
-        with patch.object(clock, "now", return_value=START + HOUR), replies("") as calls:
+        with patch.object(clock, "now", return_value=START + HOUR), replies(reply) as calls:
             result = _capture_json(["sync"])
         assert calls[0][0] == "merged"
         assert rows(conn) == before

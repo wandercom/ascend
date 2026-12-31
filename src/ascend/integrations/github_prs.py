@@ -9,6 +9,7 @@ and the read is reported incomplete, naming the repository.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -26,6 +27,12 @@ LIMIT = 100
 _ONE_SECOND = timedelta(seconds=1)
 # Nothing on GitHub was created before GitHub existed.
 _EARLIEST = datetime(2008, 1, 1, tzinfo=timezone.utc)
+# fromisoformat assumes midnight for a bare calendar or week date and can
+# mistake an offset for a clock. Require an explicit hour after the date.
+_DATE_AND_HOUR = re.compile(
+    r"(?:\d{4}-?\d{2}-?\d{2}|\d{4}-?W\d{2}(?:-?\d)?)"
+    r"[^Z+-]\d{2}"
+)
 
 
 class PullRead(BaseModel):
@@ -58,8 +65,10 @@ def _invalid_constant(value: str) -> None:
 
 def _check_merge_time(row: dict[str, Any]) -> None:
     """A merged row needs a time the exact window filter can read."""
+    value = row.get("mergedAt")
+    stamp = value.strip() if isinstance(value, str) else ""
     try:
-        merged_at = parse_instant(row.get("mergedAt"))
+        merged_at = parse_instant(stamp) if _DATE_AND_HOUR.match(stamp) else None
     except OverflowError:  # converting to UTC would exceed the datetime range
         merged_at = None
     if merged_at is None:
