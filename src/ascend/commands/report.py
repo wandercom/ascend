@@ -210,8 +210,8 @@ def _get_team_members(conn: sqlite3.Connection, team_name: str) -> tuple[Optiona
     return team, members
 
 
-# Only the selected performance report interprets availability, leaving legacy
-# snapshot storage and other consumers' contracts unchanged.
+# The performance report requires full source coverage. The dashboard also
+# uses these keys to distinguish missing activity from a measured zero.
 _PERFORMANCE_SOURCE_KEYS = {
     "github": ("commits_count", "prs_opened", "prs_merged", "reviews_given", "coauthored_commits"),
     "linear": ("issues_completed", "issues_in_progress"),
@@ -629,10 +629,49 @@ def cmd_report_git(args: argparse.Namespace) -> None:
 
 # ---- Report: Dashboard ----
 
+def _dashboard_name(name: str) -> str:
+    """Keep the name and ID together in roster bullets and ranking rows."""
+    return " ".join(name.splitlines()).strip() or "Member"
+
+
+def _dashboard_days(rows: list[sqlite3.Row]) -> list[dict]:
+    """Keep split days unscored when they lack both scores and activity readings."""
+    from ascend.integrations.snapshot import _WEIGHTS
+    from ascend.snapshot_days import _parsed, merge_days
+
+    def snapshot(row: sqlite3.Row) -> dict:
+        metrics = _parsed(row["metrics"])
+        marker = metrics.get("source_availability")
+        # A missing counter must neither erase another slice nor count as zero.
+        # Skipped or unavailable sources can leave zero placeholders.
+        for source, keys in _PERFORMANCE_SOURCE_KEYS.items():
+            state = marker.get(source) if isinstance(marker, dict) else None
+            unavailable = row["score"] is None and state in ("unavailable", "skipped")
+            for key in keys:
+                value = metrics.get(key)
+                if type(value) not in (int, float) or (unavailable and value == 0):
+                    metrics.pop(key, None)
+        return {**row, "metrics": metrics}
+
+    # merge_days recomputes split days, producing zero even with no readings.
+    # A stored zero on any slice is real, including one with no counters.
+    stored_scores = {
+        (r["member_id"], r["date"]) for r in rows
+        if isinstance(r["score"], (int, float))
+    }
+    days = merge_days(snapshot(row) for row in rows)
+    for day in days:
+        if (
+            (day["member_id"], day["date"]) not in stored_scores
+            and _WEIGHTS.keys().isdisjoint(day["metrics"])
+        ):
+            day["score"] = None
+    return days
+
+
 def cmd_report_dashboard(args: argparse.Namespace) -> None:
     """Org-wide dashboard."""
     from ascend.analysis.eligibility import exclusion_reason
-    from ascend.snapshot_days import merge_days
 
     json_mode = getattr(args, "json", False)
     copy = getattr(args, "copy", False)
@@ -673,30 +712,36 @@ def cmd_report_dashboard(args: argparse.Namespace) -> None:
         else:
             excluded_members.append({"member_id": m["id"], "member": m["name"], "reason": reason})
 
-    member_scores: dict[int, list[float | None]] = defaultdict(list)
+    snapshot_counts: dict[int, int] = defaultdict(int)
+    member_scores: dict[int, list[float]] = defaultdict(list)
     total_commits = 0
     total_prs = 0
     total_issues = 0
-    for row in merge_days(dict(r) for r in snapshot_rows):
+    for row in _dashboard_days(snapshot_rows):
         metrics = row["metrics"]
         total_commits += metrics.get("commits_count", 0)
         total_prs += metrics.get("prs_merged", 0)
         total_issues += metrics.get("issues_completed", 0)
-        if row["member_id"] in eligible:
-            member_scores[row["member_id"]].append(row["score"])
+        member_id = row["member_id"]
+        if member_id not in eligible:
+            continue
 
-    # A day can have metrics but no score. Count the day without inventing a zero.
-    averages = {}
-    for member_id, scores in member_scores.items():
-        measured = [score for score in scores if isinstance(score, (int, float))]
-        if measured:
-            averages[member_id] = sum(measured) / len(measured)
+        snapshot_counts[member_id] += 1
+        # Keep first-snapshot order for ties, even if the first day is unscored.
+        scores = member_scores[member_id]
+        if isinstance(row["score"], (int, float)):
+            scores.append(row["score"])
+
+    averages = {
+        member_id: sum(scores) / len(scores)
+        for member_id, scores in member_scores.items() if scores
+    }
 
     eligible_members = [
         {
             "member_id": member_id,
             "member": name,
-            "has_data": member_id in member_scores,
+            "has_data": member_id in snapshot_counts,
             "has_score": member_id in averages,
         }
         for member_id, name in eligible.items()
@@ -706,7 +751,8 @@ def cmd_report_dashboard(args: argparse.Namespace) -> None:
             "member_id": member_id,
             "member": eligible[member_id],
             "avg_score": round(avg, 1),
-            "snapshots": len(member_scores[member_id]),
+            "snapshots": snapshot_counts[member_id],
+            "scored_days": len(member_scores[member_id]),
         }
         for member_id, avg in sorted(averages.items(), key=lambda item: -item[1])
     ]
@@ -745,19 +791,24 @@ def cmd_report_dashboard(args: argparse.Namespace) -> None:
                 note = " — No Data"
             elif not m["has_score"]:
                 note = " — No Activity Score"
-            parts.append(f"- {m['member']} (ID {m['member_id']}){note}")
+            name = _dashboard_name(m["member"])
+            parts.append(f"- {name} (ID {m['member_id']}){note}")
         if not eligible_members:
             parts.append("None")
         parts.append("\n## Excluded Members")
         for m in excluded_members:
-            parts.append(f"- {m['member']} (ID {m['member_id']}) — {m['reason']}")
+            name = _dashboard_name(m["member"])
+            parts.append(f"- {name} (ID {m['member_id']}) — {m['reason']}")
         if not excluded_members:
             parts.append("None")
         if member_summaries:
             parts.append("\n## Member Rankings")
-            headers = ["ID", "Member", "Avg Activity", "Snapshots"]
+            headers = ["ID", "Member", "Avg Activity", "Scored Days", "Snapshots"]
             rows = [
-                [str(m["member_id"]), m["member"], str(m["avg_score"]), str(m["snapshots"])]
+                [
+                    str(m["member_id"]), _dashboard_name(m["member"]).replace("|", r"\|"),
+                    str(m["avg_score"]), str(m["scored_days"]), str(m["snapshots"]),
+                ]
                 for m in member_summaries
             ]
             parts.append(format_table(headers, rows))

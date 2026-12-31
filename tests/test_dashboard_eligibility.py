@@ -53,7 +53,7 @@ def _text_rows(output):
         if line.startswith(("#", "**")):
             heading = line
         if line.startswith("|"):
-            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip("|"))]
             if not headers:
                 headers = cells
             else:
@@ -69,6 +69,13 @@ def _rankings(output):
     return [
         str(row) for heading, row in _text_rows(output)
         if re.match(r"^#+ (eligible )?(member )?rankings\b", heading, re.I)
+    ]
+
+
+def _ranking_cells(output):
+    return [
+        row for heading, row in _text_rows(output)
+        if heading == "## Member Rankings" and isinstance(row, dict) and row["ID"].strip("-")
     ]
 
 
@@ -109,6 +116,13 @@ def _check_exclusion(ranked, name, reason):
     assert [(r["member"], r["avg_score"]) for r in data["member_rankings"]] == ranked
     rankings = _rankings(output)
     assert all(name not in line for line in rankings)
+    assert [
+        (row["ID"], row["Member"], float(row["Avg Activity"]))
+        for row in _ranking_cells(output)
+    ] == [
+        (str(row["member_id"]), row["member"], row["avg_score"])
+        for row in data["member_rankings"]
+    ]
     for member, score in ranked:
         assert any(member in line and score in _numbers(line) for line in rankings)
         for detail in _details(data, output, member):
@@ -116,6 +130,7 @@ def _check_exclusion(ranked, name, reason):
     for detail in _details(data, output, name, reason):
         assert re.search(r"\b(exclu\w*|ineligible|eligible false)\b", detail)
         assert re.search(reason, detail)
+    return data, output
 
 
 def test_engineering_manager_is_excluded_despite_higher_score(isolated_home) -> None:
@@ -157,6 +172,68 @@ def test_inactive_engineer_with_stored_score_is_excluded(isolated_home) -> None:
     _check_exclusion([], "Zeri", r"\b(inactive|departed|not active|non active|status)\b")
 
 
+@pytest.mark.parametrize("status", [
+    "pip", "needs_attention", " PiP ", "NEEDS_ATTENTION", "Needs Attention", "needs-attention",
+    "P.I.P.", "On improvement plan",
+])
+def test_coaching_status_is_private_and_does_not_exclude_engineers(isolated_home, status) -> None:
+    _seed(
+        isolated_home,
+        (1, "Tavi", "Engineer", status, 8),
+        (2, "Sela", "Engineering Manager", status, 90),
+        (3, "Rumi", None, "active", 6),
+    )
+    data, output = _check_exclusion([("Tavi", 8), ("Rumi", 6)], "Sela", r"\bengineering manager\b")
+    for rendered in (json.dumps(data), output):
+        assert not re.search(r"\b(pip|needs attention)\b", _words(rendered))
+        assert status.strip().casefold() not in rendered.casefold()
+    assert data["active_members"] == 1
+    assert data["total_commits"] == 104
+
+
+def test_unknown_status_is_not_echoed_or_treated_as_active(isolated_home) -> None:
+    _seed(
+        isolated_home,
+        (1, "Ren", "Engineer", "private\nnote", 13),
+        (2, "Tavi", "", " Active ", 8),
+    )
+    data, output = _check_exclusion([("Tavi", 8)], "Ren", r"\bstatus\b")
+    assert "private" not in output
+    assert "private" not in json.dumps(data)
+
+
+@pytest.mark.parametrize(("title", "reason"), [
+    ("Engineering Team Manager", r"\bengineering manager\b"),
+    ("Manager, Product", r"\bproduct manager\b"),
+    ("Q.A. Engineer", r"\bqa\b"),
+    ("Senior ENG-Team Mgr.", r"\bengineering manager\b"),
+    ("Mgr. of Product", r"\bproduct manager\b"),
+    ("P.M.", r"\bpm\b"),
+    ("E.M.", r"\bem\b|\bengineering manager\b"),
+])
+def test_explicit_role_variants(isolated_home, title, reason) -> None:
+    _seed(
+        isolated_home,
+        (1, "Ari", title, "active", 41),
+        (2, "Fera", "Product Engineer", "active", 12),
+    )
+    _check_exclusion([("Fera", 12)], "Ari", reason)
+
+
+@pytest.mark.parametrize("title", [
+    "Engineering Intern", "Intern Engineer", "Intern, Platform", "Software Engineer Intern II",
+    "Intern Backend Engineer", "Intern SWE", "Engineering Intern   -   Platform",
+])
+def test_intern_mentor_is_not_an_intern(isolated_home, title) -> None:
+    _seed(
+        isolated_home,
+        (1, "Rumi", "Software Engineer, Intern Mentor", "active", 11),
+        (2, "Varo", title, "active", 23),
+        (3, "Neri", "Intern Mentor & Software Engineer", "active", 7),
+    )
+    _check_exclusion([("Rumi", 11), ("Neri", 7)], "Varo", r"\bintern\b")
+
+
 @pytest.mark.parametrize(("second_day", "expected"), [
     (False, [(28, 19), (21, 7)]),
     (True, [(21, 20), (28, 9.5)]),
@@ -176,11 +253,152 @@ def test_same_name_rankings_keep_each_id_and_average(isolated_home, second_day, 
         for row in rows
     ] == [("Sora Vale", member_id, score) for member_id, score in expected]
 
-    lines = [line for line in _rankings(_capture(DASHBOARD)) if "Sora Vale" in line]
+    output = _capture(DASHBOARD)
+    lines = [line for line in _rankings(output) if "Sora Vale" in line]
     assert len(lines) == 2
     for line, (member_id, score) in zip(lines, expected, strict=True):
         assert member_id in _numbers(line)
         assert score in _numbers(line)
+    assert [
+        (row["ID"], row["Member"], float(row["Avg Activity"]))
+        for row in _ranking_cells(output)
+    ] == [(str(member_id), "Sora Vale", score) for member_id, score in expected]
+
+
+def test_multiline_names_stay_with_their_ids_in_text(isolated_home) -> None:
+    _seed(
+        isolated_home,
+        (1, "Sora\nVale", "Engineer", "active", 7),
+        (2, "Sela\r\nMoon", "Engineering Manager", "active", 90),
+        (3, "Kiri\u2028Lake", "Engineer", "active", None),
+        (4, "Tavi", "Engineer", "active", 8),
+    )
+    data = _capture_json(DASHBOARD)
+    assert data["member_rankings"][1]["member"] == "Sora\nVale"
+    assert data["excluded_members"][0]["member"] == "Sela\r\nMoon"
+    assert data["eligible_members"][0]["member"] == "Kiri\u2028Lake"
+    output = _capture(DASHBOARD)
+    lines = output.splitlines()
+    assert "- Sora Vale (ID 1)" in lines
+    assert "- Sela Moon (ID 2) — Engineering Manager" in lines
+    assert "- Kiri Lake (ID 3) — No Data" in lines
+    assert "- Tavi (ID 4)" in lines
+    assert [(r["ID"], r["Member"]) for r in _ranking_cells(output)] == [
+        ("4", "Tavi"), ("1", "Sora Vale"),
+    ]
+
+
+def test_pipe_in_a_name_stays_inside_the_member_column(isolated_home) -> None:
+    _seed(isolated_home, (21, "Sora\nVale | Dev", "Engineer", "active", 7))
+    assert _capture_json(DASHBOARD)["member_rankings"][0]["member"] == "Sora\nVale | Dev"
+    output = _capture(DASHBOARD)
+    assert "- Sora Vale | Dev (ID 21)" in output.splitlines()
+    row, = _ranking_cells(output)
+    assert (row["ID"], row["Member"], float(row["Avg Activity"])) == ("21", r"Sora Vale \| Dev", 7)
+
+
+@pytest.mark.parametrize("metrics", [
+    {}, {"open_prs": 4}, {"issues_in_progress": None}, {"commits_count": None},
+])
+def test_merged_missing_scores_are_not_measured_zeros(isolated_home, metrics) -> None:
+    _seed(
+        isolated_home,
+        (1, "Kiri", "Engineer", "active", None),
+        (2, "Tavi", "Engineer", "active", 0),
+    )
+    _add_snapshot(isolated_home, 1, DAY, metrics, None)
+    _add_snapshot(isolated_home, 1, DAY, metrics, None)
+    _add_snapshot(isolated_home, 2, DAY, {}, None)
+
+    data = _capture_json(DASHBOARD)
+    assert [(r["member"], r["avg_score"]) for r in data["member_rankings"]] == [("Tavi", 0)]
+    assert [(r["member"], r["has_data"], r["has_score"]) for r in data["eligible_members"]] == [
+        ("Kiri", True, False), ("Tavi", True, True),
+    ]
+    output = _capture(DASHBOARD)
+    assert "- Kiri (ID 1) — No Activity Score" in output.splitlines()
+    assert [(r["Member"], float(r["Avg Activity"])) for r in _ranking_cells(output)] == [("Tavi", 0)]
+
+
+@pytest.mark.parametrize("state", ["unavailable", "skipped"])
+def test_missing_scores_distinguish_unavailable_and_observed_zeros(isolated_home, state) -> None:
+    _seed(
+        isolated_home,
+        (1, "Ari", "Engineer", "active", None),
+        (2, "Fera", "Engineer", "active", None),
+    )
+    for member_id, availability in [(1, state), (2, "observed")]:
+        _add_snapshot(isolated_home, member_id, DAY, {
+            "commits_count": 0, "source_availability": {"github": availability},
+        }, None)
+        _add_snapshot(isolated_home, member_id, DAY, {}, None)
+    data = _capture_json(DASHBOARD)
+    assert [(r["member"], r["avg_score"]) for r in data["member_rankings"]] == [("Fera", 0)]
+
+
+def test_zero_ties_keep_first_snapshot_order(isolated_home) -> None:
+    _seed(
+        isolated_home,
+        (1, "Ari", "Engineer", "active", None),
+        (2, "Fera", "Engineer", "active", 0),
+    )
+    _add_snapshot(isolated_home, 1, DAY, {}, None)
+    _add_snapshot(isolated_home, 1, NEXT_DAY, {}, None)
+    _add_snapshot(isolated_home, 1, NEXT_DAY, {}, 0)
+    assert [
+        (r["member"], r["avg_score"], r["scored_days"], r["snapshots"])
+        for r in _capture_json(DASHBOARD)["member_rankings"]
+    ] == [("Ari", 0, 1, 2), ("Fera", 0, 1, 1)]
+
+
+def test_ranking_discloses_the_number_of_days_in_the_average(isolated_home) -> None:
+    _seed(
+        isolated_home,
+        (1, "Tavi", "Engineer", "active", 8),
+        (2, "Rumi", "Engineer", "active", 12),
+    )
+    _add_snapshot(isolated_home, 1, NEXT_DAY, {"commits_count": 3}, None)
+    _add_snapshot(isolated_home, 2, NEXT_DAY, {"commits_count": 0}, 0)
+    data = _capture_json(DASHBOARD)
+    assert data["total_commits"] == 23
+    assert [
+        (r["member"], r["avg_score"], r["scored_days"], r["snapshots"])
+        for r in data["member_rankings"]
+    ] == [("Tavi", 8, 1, 2), ("Rumi", 6, 2, 2)]
+    assert [
+        (r["Member"], float(r["Avg Activity"]), r["Scored Days"], r["Snapshots"])
+        for r in _ranking_cells(_capture(DASHBOARD))
+    ] == [("Tavi", 8, "1", "2"), ("Rumi", 6, "2", "2")]
+
+
+def test_split_days_keep_measured_activity_and_count_once(isolated_home) -> None:
+    _seed(
+        isolated_home,
+        (1, "Tavi", "Engineer", "active", None),
+        (2, "Rumi", "Engineer", "active", None),
+    )
+    _add_snapshot(isolated_home, 1, DAY, {"commits_count": 80}, 80)
+    _add_snapshot(isolated_home, 1, DAY, {"commits_count": 80}, 80)
+    _add_snapshot(isolated_home, 1, NEXT_DAY, {}, 34)
+    _add_snapshot(isolated_home, 2, DAY, {"reviews_given": 2}, None)
+    _add_snapshot(isolated_home, 2, DAY, {"prs_opened": 1}, None)
+    data = _capture_json(DASHBOARD)
+    assert data["total_commits"] == 160
+    assert [
+        (r["member"], r["avg_score"], r["snapshots"]) for r in data["member_rankings"]
+    ] == [("Tavi", 67, 2), ("Rumi", 7, 1)]
+
+
+@pytest.mark.parametrize("missing_first", [True, False])
+def test_missing_counters_never_erase_measured_activity(isolated_home, missing_first) -> None:
+    _seed(isolated_home, (1, "Fera", "Engineer", "active", None))
+    rows = [({"commits_count": None}, None), ({"commits_count": 3}, 3)]
+    for metrics, score in (rows if missing_first else reversed(rows)):
+        _add_snapshot(isolated_home, 1, DAY, metrics, score)
+    data = _capture_json(DASHBOARD)
+    assert data["total_commits"] == 3
+    row, = data["member_rankings"]
+    assert (row["avg_score"], row["scored_days"], row["snapshots"]) == (3, 1, 1)
 
 
 @pytest.mark.parametrize("with_peer", [False, True], ids=["alone", "with-ranked-peer"])
