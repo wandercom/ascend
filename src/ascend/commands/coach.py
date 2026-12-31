@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from typing import Any, NamedTuple, Optional
@@ -689,10 +690,34 @@ def _has_sync_gap(
     return bool(subtract(period, spans))
 
 
+def _snapshot_count(value: Any) -> int | None:
+    """Keep whole counts additive even when a slice stores a JSON float."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return value if type(value) is int and value >= 0 else None
+
+
+def _pair_bug_counts(metrics: dict) -> None:
+    """Keep each slice's bugs and touched issues together when rebuilding a day."""
+    from ascend.analysis.peer_comparison import _measurement
+
+    if "issues_touched" not in metrics:
+        metrics.pop("bug_issues", None)
+        return
+    bugs = _snapshot_count(metrics.get("bug_issues"))
+    if "bug_issues" not in metrics and _measurement(metrics.get("bug_share")) == 0:
+        bugs = 0  # Sparse snapshots can report a measured zero directly.
+    if bugs is None or bugs > metrics["issues_touched"]:
+        metrics["issues_touched"] = 0
+        bugs = 0
+    metrics["bug_issues"] = bugs
+
+
 def _analysis_days(
     conn: sqlite3.Connection, member_id: int, window: _AnalysisWindow,
 ) -> tuple[list[dict], int | None, str | None, set[str]]:
     """Return days, approval evidence and dimensions with incomplete coverage."""
+    from ascend.analysis.peer_comparison import _measurement
     from ascend.snapshot_days import _parsed, merge_days
 
     # Check each slice before collapsing days. One slice's counter can otherwise
@@ -732,10 +757,22 @@ def _analysis_days(
             count = metrics.get(key)
             if type(count) is not int or count < 0:
                 missing.add(key)
-        # A null or nonnumeric counter cannot be added to a later slice.
-        for key in ("prs_merged", "reviews_given", "reopened"):
-            if not isinstance(metrics.get(key), (int, float)):
-                metrics.pop(key, None)
+            if key in metrics and type(count) not in (int, float):
+                metrics[key] = 0
+        # Normalize after checking approval evidence. Keep an explicit null
+        # touched count present so it can't fall back to completed issues.
+        for key in ("prs_merged", "issues_completed", "issues_touched"):
+            if key in metrics:
+                metrics[key] = _snapshot_count(metrics[key]) or 0
+
+        # A split day recomputes the percentile before we check for a measured zero.
+        if "pr_cycle_hours" in metrics:
+            samples = metrics["pr_cycle_hours"]
+            if not isinstance(samples, list):
+                samples = []
+            metrics["pr_cycle_hours"] = [
+                hours for hours in map(_measurement, samples) if hours is not None and hours >= 0
+            ]
         # With no ingredients, merge_days defaults an all-null reading to zero.
         for key in ("pr_cycle_p85_hours", "bug_share"):
             if metrics.get(key) is None:
@@ -746,7 +783,14 @@ def _analysis_days(
         return [], None, "no snapshot data in window", missing
     if _has_sync_gap(conn, snapshots, window):
         gap = gap or "gap in GitHub sync coverage"
-        missing.update(("merges_per_week", "reviews_given", "reopened"))
+        missing.update((
+            "merges_per_week", "reviews_given", "reopened", "pr_cycle_p85_hours", "bug_share",
+        ))
+    # A single snapshot carries its share directly, independent of bug_issues.
+    slices = Counter(snapshot["date"] for snapshot in snapshots)
+    for snapshot in snapshots:
+        if slices[snapshot["date"]] > 1:
+            _pair_bug_counts(snapshot["metrics"])
     return merge_days(snapshots), None if gap else unapproved, gap, missing
 
 
@@ -758,12 +802,14 @@ def _observed_zero(metrics: dict, key: str) -> bool:
         return False
     # Older snapshots used completed issues and did not store cycle samples.
     if key == "bug_share":
-        return metrics.get("issues_touched", metrics.get("issues_completed")) != 0
-    if key == "pr_cycle_p85_hours":
+        count = metrics.get("issues_touched", metrics.get("issues_completed"))
+    elif key == "pr_cycle_p85_hours":
         if "pr_cycle_hours" in metrics:
             return bool(metrics["pr_cycle_hours"])
-        return metrics.get("prs_merged") != 0
-    return True  # Stale hours can be zero even with no open PRs.
+        count = metrics.get("prs_merged")
+    else:
+        return True  # Stale hours can be zero even with no open PRs.
+    return type(count) is int and count > 0
 
 
 def _aggregate_member_metrics(
