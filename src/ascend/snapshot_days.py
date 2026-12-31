@@ -16,11 +16,17 @@ from __future__ import annotations
 import json
 from typing import Any, Iterable, Mapping
 
+from ascend.integrations.frameworks import _INPUT_SOURCES
 from ascend.integrations.github import _percentile
 from ascend.integrations.snapshot import _MAX_SCORE, _WEIGHTS
 
 # Describe the moment of a run, not a span of time.
 READINGS = ("open_prs", "stale_hours", "rotting_prs", "prs_opened", "issues_in_progress")
+# Every observed slice needs its source's event counts for the activity index.
+_EVENT_SOURCES = {
+    key: source for key, source in _INPUT_SOURCES.items()
+    if key in _WEIGHTS and key not in READINGS
+}
 # Rebuilt from ingredients after merging, never summed.
 _DERIVED = ("pr_cycle_p85_hours", "bug_share", "test_ratio", "review_avg_criticality")
 _AVAILABILITY_RANK = ("unavailable", "unknown", "skipped", "observed")
@@ -39,6 +45,19 @@ def _parsed(metrics: Any) -> dict[str, Any]:
         except json.JSONDecodeError:
             metrics = {}
     return dict(metrics) if isinstance(metrics, Mapping) else {}
+
+
+def _slice_availability(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Check activity counts before another slice's values can hide a gap."""
+    marker = metrics.get("source_availability")
+    if not isinstance(marker, Mapping):
+        return {}
+    states = dict(marker)
+    for key, source in _EVENT_SOURCES.items():
+        value = metrics.get(key)
+        if states.get(source) == "observed" and (type(value) is not int or value < 0):
+            states[source] = "unknown"
+    return states
 
 
 def _merge_availability(markers: list[Any]) -> dict[str, str]:
@@ -65,8 +84,8 @@ def merge_metrics(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
                     merged[key] = value  # the latest row that carries it wins
             elif key == "pr_cycle_hours":
                 merged[key] = list(merged.get(key, [])) + list(value or [])
-            elif key in ("prod_lines_added", "test_lines_added"):
-                # Keep null if no count was reported, without erasing earlier lines.
+            elif key in _EVENT_SOURCES or key in ("prod_lines_added", "test_lines_added"):
+                # Keep null if no count was reported, without erasing earlier counts.
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     merged[key] = (merged.get(key) or 0) + value
                 else:
@@ -77,7 +96,7 @@ def merge_metrics(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
                 merged[key] = value
     if any("source_availability" in m for m in rows):
         merged["source_availability"] = _merge_availability(
-            [m.get("source_availability") for m in rows]
+            [_slice_availability(m) for m in rows]
         )
 
     def latest(key: str) -> Any:
