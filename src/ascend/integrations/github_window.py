@@ -93,6 +93,11 @@ def read_github(
                     "incomplete", f"{repo.name}: git fetch failed; local history may be stale",
                 ))
 
+    # A review in a backfill can belong to a pull request that merged later.
+    pull_window = window
+    if not window.empty and window.until < run_start:
+        pull_window = Window(since=window.since, until=run_start)
+
     since_text = (window.since - _CONTEXT).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     touch_index: dict[tuple[str, str], list[tuple[int, Optional[str], bool]]] = defaultdict(list)
     seen_commit: set[tuple[str, str]] = set()
@@ -111,7 +116,7 @@ def read_github(
                     read, record, repo.name, handles, email_to_handle,
                     touch_index, seen_commit, seen_coauthor,
                 )
-            pulls = read_pull_requests(f"{github_org}/{repo.name}", window, run_start)
+            pulls = read_pull_requests(f"{github_org}/{repo.name}", pull_window, run_start)
             if pulls.status != "complete":
                 problems.append((pulls.status, pulls.reason or f"{pulls.repo_slug}: read not complete"))
             if pulls.status != "failed":
@@ -180,15 +185,13 @@ def _take_pulls(
             merged_at = parse_instant(raw.get("mergedAt"))
             created = parse_instant(raw.get("createdAt"))
             updated = parse_instant(raw.get("updatedAt"))
-            if is_merged:
-                if not read.window.contains(merged_at):
-                    continue  # the search is to the second; the window is exact
-                read.merged.append({"pr": pr, "at": merged_at, "created": created})
-            else:
+            if not is_merged:
                 read.open.append({"pr": pr, "updated": updated})
+            elif read.window.contains(merged_at):
+                read.merged.append({"pr": pr, "at": merged_at, "created": created})
             # A review without its own time counts when the pull request merged,
             # or when it last changed while still open.
-            fallback = (merged_at if is_merged else updated) or created
+            fallback = merged_at if is_merged else (updated or created)
             for review in raw.get("latestReviews") or []:
                 author = review.get("author") if isinstance(review, dict) else None
                 login = author.get("login", "") if isinstance(author, dict) else ""
