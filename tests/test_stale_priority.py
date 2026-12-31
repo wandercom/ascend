@@ -99,10 +99,22 @@ def _check_markdown(text, expected):
         assert "No stale high-priority tickets found." in text
 
 
+def _report_path(directory, moment=TUESDAY):
+    return directory / "2026-06" / "project" / f"{moment.date()}_stale_tickets.md"
+
+
 def _saved(directory, moment=TUESDAY):
-    path = directory / "2026-06" / "project" / f"{moment.date()}_stale_tickets.md"
+    path = _report_path(directory, moment)
     assert path.is_file(), path
-    return path.read_text()
+    return path.read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def previous_report(reports, serve) -> Path:
+    serve(_issue("H-1", OLD))
+    _capture(STALE + ["--save"])
+    _check_markdown(_saved(reports), {"H-1": "In Progress"})
+    return _report_path(reports)
 
 
 @pytest.mark.parametrize(("flags", "expected"), [
@@ -213,6 +225,106 @@ def test_retry_interrupted_page(reports, tickets) -> None:
     expected = {"F-1": "Someday", "F-2": "In Progress"}
     _check_rows(rows, expected)
     _check_markdown(_saved(reports), expected)
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["first-page", "next-page"])
+@pytest.mark.parametrize("json_mode", [True, False], ids=["json", "text"])
+def test_exhausted_retries_keep_previous_report(
+    previous_report, tickets, capsys, partial, json_mode,
+) -> None:
+    before = previous_report.read_bytes()
+    replies: list[BytesIO | URLError] = [_response([tickets[1]], "more")] if partial else []
+    replies.extend(URLError("interrupted") for _ in range(3))
+    expected = {"F-2": "In Progress"} if partial else {}
+    with patch.object(linear, "urlopen", side_effect=replies) as request:
+        if json_mode:
+            _check_rows(_capture_json(STALE + ["--save"]), expected)
+        else:
+            output = _capture(STALE + ["--save"])
+            _check_markdown(output, expected)
+            assert "Saved to" not in output
+    assert request.call_count == len(replies)
+    assert previous_report.read_bytes() == before
+    assert "not saved" in capsys.readouterr().err
+
+
+def test_complete_empty_fetch_replaces_previous_report(reports, previous_report, serve) -> None:
+    serve()
+    _check_rows(_capture_json(STALE + ["--save"]), {})
+    _check_markdown(_saved(reports), {})
+
+
+@pytest.mark.parametrize("complete", [False, True], ids=["interrupted", "complete"])
+def test_save_requires_every_team_to_finish(reports, tickets, complete) -> None:
+    settings = _settings(reports)
+    settings.linear_team_ids = ["second"]
+    config.save_config(settings)
+    backlog, started = tickets
+    replies = [
+        page([started], "more"), page([]) if complete else None,
+        page([backlog], "more"), page([started]),
+    ]
+    with patch.object(linear, "_graphql", side_effect=replies) as request:
+        rows = _capture_json(STALE + ["--all", "--save"])
+    teams = [call.args[2]["teamId"] for call in request.call_args_list]
+    assert teams == ["unit", "unit", "second", "second"]
+    expected = {"F-1": "Someday", "F-2": "In Progress"}
+    _check_rows(rows, expected)
+    if complete:
+        _check_markdown(_saved(reports), expected)
+    else:
+        assert not _report_path(reports).exists()
+
+
+@pytest.mark.parametrize("last_page", [
+    {"issues": {"pageInfo": {"hasNextPage": False}}},
+    {"issues": {"nodes": []}},
+    {"issues": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": None}}},
+    page([], "more"),
+], ids=["missing-nodes", "missing-page-info", "missing-cursor", "repeated-cursor"])
+def test_unfinished_pagination_does_not_save(reports, last_page) -> None:
+    with patch.object(linear, "_graphql", side_effect=[page([], "more"), last_page]):
+        _check_rows(_capture_json(STALE + ["--save"]), {})
+    assert not _report_path(reports).exists()
+
+
+@pytest.mark.parametrize("default_encoding", ["ascii", "utf-8"])
+def test_json_save_writes_utf8(reports, previous_report, serve, default_encoding) -> None:
+    serve(dict(_issue("H-2", OLD), title="Café ☕"))
+    with patch("io.text_encoding", lambda encoding, stacklevel=2: encoding or default_encoding):
+        rows = _capture_json(STALE + ["--save"])
+    _check_rows(rows, {"H-2": "In Progress"})
+    text = _saved(reports)
+    _check_markdown(text, {"H-2": "In Progress"})
+    assert "### H-2 — Café ☕" in text
+
+
+def test_failed_replace_keeps_previous_report(previous_report, serve) -> None:
+    before = previous_report.read_bytes()
+    serve(_issue("H-2", OLD))
+
+    def fail_replace(source, destination):
+        assert Path(destination) == previous_report
+        assert previous_report.read_bytes() == before
+        _check_markdown(Path(source).read_text(encoding="utf-8"), {"H-2": "In Progress"})
+        raise OSError("replace failed")
+
+    with patch("os.replace", fail_replace):
+        with pytest.raises(OSError, match="replace failed"):
+            _capture_json(STALE + ["--save"])
+    assert previous_report.read_bytes() == before
+    assert list(previous_report.parent.iterdir()) == [previous_report]
+
+
+def test_save_respects_parent_after_directory_link(reports, serve) -> None:
+    nested = reports / "nested" / "inner"
+    nested.mkdir(parents=True)
+    link = reports / "shortcut"
+    link.symlink_to(nested, target_is_directory=True)
+    config.save_config(_settings(link / ".." / "out"))
+    serve(_issue("H-2", OLD))
+    _capture(STALE + ["--save"])
+    _check_markdown(_saved(nested.parent / "out"), {"H-2": "In Progress"})
 
 
 @pytest.mark.parametrize("seed", range(10))

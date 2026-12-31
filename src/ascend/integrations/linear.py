@@ -303,27 +303,34 @@ def fetch_stale_priority_issues(
     stale_hours: int = 48,
     *,
     max_backlog_age: timedelta | None = None,
-) -> list[dict[str, Any]]:
+) -> IssueBatch:
     """Fetch high-priority/urgent active issues that have gone stale.
 
     An issue is stale if updatedAt is older than stale_hours ago.
     If set, max_backlog_age excludes backlog and unstarted issues older than that.
+    Rows are still available if a team read fails, with coverage_complete=False.
     """
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=stale_hours)
     all_stale: list[tuple[dict[str, Any], bool]] = []
+    complete = True
 
     for team_id in team_ids:
         cursor = None
+        seen_cursors: set[str] = set()
+        team_complete = False
         while True:
             variables: dict[str, Any] = {"teamId": team_id, "first": 50}
             if cursor:
                 variables["cursor"] = cursor
             result = _graphql(api_key, _STALE_PRIORITY_QUERY, variables)
-            if result is None:
+            issues_data = result.get("issues") if isinstance(result, dict) else None
+            if not isinstance(issues_data, dict):
                 break
-            issues_data = result.get("issues", {})
-            for issue in issues_data.get("nodes", []):
+            nodes = issues_data.get("nodes")
+            if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
+                break
+            for issue in nodes:
                 updated = issue.get("updatedAt", "")
                 if not updated:
                     continue
@@ -364,15 +371,25 @@ def fetch_stale_priority_issues(
                         all_stale.append((item, old_backlog))
                 except (ValueError, TypeError):
                     continue
-            page_info = issues_data.get("pageInfo", {})
-            if page_info.get("hasNextPage") and page_info.get("endCursor"):
-                cursor = page_info["endCursor"]
-            else:
+            page_info = issues_data.get("pageInfo")
+            if not isinstance(page_info, dict):
                 break
+            has_next = page_info.get("hasNextPage")
+            if has_next is False:
+                team_complete = True
+                break
+            if has_next is not True:
+                break
+            cursor = page_info.get("endCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+        if not team_complete:
+            complete = False
 
     # Deduplicate by identifier (same issue may appear from multiple teams)
     seen: set[str] = set()
-    deduped: list[dict[str, Any]] = []
+    deduped = IssueBatch([], coverage_complete=complete)
     for item, old_backlog in all_stale:
         ident = item["identifier"]
         if ident not in seen:

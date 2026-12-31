@@ -9,12 +9,13 @@ import sqlite3
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Optional
 
 from ascend.audit import log_operation
 from ascend.config import DB_PATH, load_config
 from ascend.db import get_connection
-from ascend.output import format_table, render_output
+from ascend.output import format_table, print_status, render_output
 
 
 def _get_conn() -> sqlite3.Connection:
@@ -784,6 +785,10 @@ def cmd_report_stale(args: argparse.Namespace) -> None:
         args={"stale_hours": stale_hours, "count": len(stale)},
     )
 
+    if save and not stale.coverage_complete:
+        print_status("Linear fetch incomplete. Stale report not saved.")
+        save = False
+
     if json_mode:
         render_output(stale, json_mode=True, copy=copy)
 
@@ -843,7 +848,14 @@ def cmd_report_stale(args: argparse.Namespace) -> None:
             project_dir.mkdir(parents=True, exist_ok=True)
             filename = now.strftime("%Y-%m-%d") + "_stale_tickets.md"
             out_path = project_dir / filename
-            out_path.write_text(output_text + "\n")
+            # Resolve directory links before tempfile normalizes any ".." components.
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=project_dir.resolve(),
+                delete_on_close=False,
+            ) as tmp:
+                tmp.write(output_text + "\n")
+                tmp.close()
+                os.replace(tmp.name, out_path)
             if not json_mode:
                 render_output(f"\nSaved to {out_path}")
 
