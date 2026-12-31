@@ -238,13 +238,32 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     except sqlite3.OperationalError:
         current = 0
 
-    if current < SCHEMA_VERSION:
-        conn.executescript(_SCHEMA_SQL)
-        conn.execute(
-            "INSERT INTO schema_version (version) VALUES (?)",
-            (SCHEMA_VERSION,),
-        )
-        conn.commit()
+    if current > SCHEMA_VERSION:
+        return conn
+
+    # Sync can record the current version before the rest of the schema exists.
+    # A missing trigger may have left earlier meeting changes unindexed.
+    search_objects = conn.execute(
+        """SELECT COUNT(*) FROM sqlite_master
+           WHERE (type = 'table' AND name = 'meetings_fts' COLLATE NOCASE)
+              OR (type = 'trigger' AND name COLLATE NOCASE IN
+                  ('meetings_ai', 'meetings_ad', 'meetings_au'))"""
+    ).fetchone()[0]
+
+    upgrade = current < SCHEMA_VERSION
+    rebuild_fts = search_objects < 4
+    with conn:
+        # Keep creation and backfill atomic without locking a healthy database.
+        begin = "BEGIN IMMEDIATE;\n" if upgrade or rebuild_fts else ""
+        conn.executescript(begin + _SCHEMA_SQL)
+        if rebuild_fts:
+            conn.execute("INSERT INTO meetings_fts(meetings_fts) VALUES ('rebuild')")
+        if upgrade:
+            conn.execute(
+                """INSERT INTO schema_version (version) SELECT ?
+                   WHERE NOT EXISTS (SELECT 1 FROM schema_version WHERE version = ?)""",
+                (SCHEMA_VERSION, SCHEMA_VERSION),
+            )
 
     return conn
 
