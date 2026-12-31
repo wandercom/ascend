@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import anthropic
 from pydantic import BaseModel, field_validator
@@ -110,12 +111,17 @@ def get_client(config: AscendConfig) -> Optional[anthropic.Anthropic]:
         return None
 
 
-def summarize_transcript(
+def _process_meeting[T](
+    command: str,
     raw_text: str,
     config: AscendConfig,
-    client: Optional[anthropic.Anthropic] = None,
-) -> Optional[str]:
-    """Summarize a meeting transcript. Returns None on any failure."""
+    client: Optional[anthropic.Anthropic],
+    *,
+    system: str,
+    parse: Callable[[str], Optional[T]],
+    max_tokens: int = 4096,
+) -> Optional[T]:
+    """Audit each attempted request once, after checking the reply."""
     try:
         if not raw_text or not raw_text.strip():
             return None
@@ -123,19 +129,71 @@ def summarize_transcript(
             client = get_client(config)
         if client is None:
             return None
-
-        response = client.messages.create(
-            model=config.model, max_tokens=4096,
-            system=_SUMMARY_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": _truncate(raw_text)}],
-        )
-        result = response.content[0].text
-        log_operation("summarize_transcript", result="success")
-        return result if result else None
-    except Exception:
-        logger.error("Error in summarize_transcript", exc_info=True)
-        log_operation("summarize_transcript", error="failed")
+        model = config.model
+        content = _truncate(raw_text)
+    except Exception as exc:
+        logger.error("Error preparing %s (%s)", command, type(exc).__name__)
         return None
+
+    try:
+        response = client.messages.create(
+            model=model, max_tokens=max_tokens,
+            system=system,
+            messages=[{"role": "user", "content": content}],
+        )
+        text = getattr(response.content[0], "text", None)
+        result = parse(text) if isinstance(text, str) and text.strip() else None
+    except Exception as exc:
+        logger.error("Error in %s (%s)", command, type(exc).__name__)
+        result = None
+
+    # Only None signals failure. An empty item list and a score of zero are valid.
+    try:
+        if result is None:
+            log_operation(command, error="failed")
+        elif isinstance(result, list):
+            log_operation(command, result=f"extracted {len(result)} items")
+        else:
+            log_operation(command, result="success")
+    except Exception:
+        logger.warning("Could not write audit entry for %s", command)
+    return result
+
+
+def summarize_transcript(
+    raw_text: str,
+    config: AscendConfig,
+    client: Optional[anthropic.Anthropic] = None,
+) -> Optional[str]:
+    """Summarize a meeting transcript. Returns None on any failure."""
+    return _process_meeting(
+        "summarize_transcript", raw_text, config, client,
+        system=_SUMMARY_SYSTEM_PROMPT, parse=str,
+    )
+
+
+def _parse_items(text: str) -> Optional[list[dict[str, Any]]]:
+    try:
+        parsed = _parse_json(text)
+    except (json.JSONDecodeError, ValueError):
+        logger.warning("Malformed JSON response from Claude in extract_items")
+        return None
+
+    if not isinstance(parsed, list):
+        return None
+
+    items: list[dict[str, Any]] = []
+    for raw_item in parsed:
+        if not isinstance(raw_item, dict):
+            continue
+        try:
+            validated = MeetingItemExtract(**raw_item)
+            items.append(validated.model_dump())
+        except Exception:
+            logger.warning("Dropping invalid meeting item")
+    if parsed and not items:
+        return None
+    return items
 
 
 def extract_items(
@@ -144,42 +202,33 @@ def extract_items(
     client: Optional[anthropic.Anthropic] = None,
 ) -> list[dict[str, Any]]:
     """Extract structured meeting items. Returns [] on any failure."""
+    items = _process_meeting(
+        "extract_items", raw_text, config, client,
+        system=_EXTRACT_SYSTEM_PROMPT, parse=_parse_items,
+    )
+    return items if items is not None else []
+
+
+def _parse_sentiment(raw_response: str) -> Optional[float]:
+    score = None
     try:
-        if not raw_text or not raw_text.strip():
-            return []
-        if client is None:
-            client = get_client(config)
-        if client is None:
-            return []
-
-        response = client.messages.create(
-            model=config.model, max_tokens=4096,
-            system=_EXTRACT_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": _truncate(raw_text)}],
-        )
+        parsed = _parse_json(raw_response)
+        if isinstance(parsed, dict) and "score" in parsed:
+            score = float(parsed["score"])
+        elif isinstance(parsed, (int, float)):
+            score = float(parsed)
+    except (json.JSONDecodeError, ValueError, TypeError):
         try:
-            parsed = _parse_json(response.content[0].text)
-        except (json.JSONDecodeError, ValueError):
-            logger.warning("Malformed JSON response from Claude in extract_items")
-            return []
+            score = float(raw_response.strip())
+        except (ValueError, TypeError):
+            return None
 
-        if not isinstance(parsed, list):
-            return []
-
-        items: list[dict[str, Any]] = []
-        for raw_item in parsed:
-            if not isinstance(raw_item, dict):
-                continue
-            try:
-                validated = MeetingItemExtract(**raw_item)
-                items.append(validated.model_dump())
-            except Exception:
-                logger.warning("Dropping invalid item: %s", raw_item)
-        log_operation("extract_items", result=f"extracted {len(items)} items")
-        return items
-    except Exception:
-        logger.error("Error in extract_items", exc_info=True)
-        return []
+    if score is None or math.isnan(score):
+        return None
+    if score < 0.0 or score > 1.0:
+        logger.warning("Sentiment score %.4f out of range, clamping", score)
+        score = max(0.0, min(1.0, score))
+    return score
 
 
 def analyze_sentiment(
@@ -188,44 +237,10 @@ def analyze_sentiment(
     client: Optional[anthropic.Anthropic] = None,
 ) -> Optional[float]:
     """Analyze sentiment. Returns float in [0.0, 1.0] or None."""
-    try:
-        if not raw_text or not raw_text.strip():
-            return None
-        if client is None:
-            client = get_client(config)
-        if client is None:
-            return None
-
-        response = client.messages.create(
-            model=config.model, max_tokens=256,
-            system=_SENTIMENT_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": _truncate(raw_text)}],
-        )
-        raw_response = response.content[0].text
-        score = None
-        try:
-            parsed = _parse_json(raw_response)
-            if isinstance(parsed, dict) and "score" in parsed:
-                score = float(parsed["score"])
-            elif isinstance(parsed, (int, float)):
-                score = float(parsed)
-        except (json.JSONDecodeError, ValueError, TypeError):
-            try:
-                score = float(raw_response.strip())
-            except (ValueError, TypeError):
-                return None
-
-        if score is None:
-            return None
-        if score < 0.0 or score > 1.0:
-            logger.warning("Sentiment score %.4f out of range, clamping", score)
-            score = max(0.0, min(1.0, score))
-
-        log_operation("analyze_sentiment", result="success")
-        return score
-    except Exception:
-        logger.error("Error in analyze_sentiment", exc_info=True)
-        return None
+    return _process_meeting(
+        "analyze_sentiment", raw_text, config, client,
+        system=_SENTIMENT_SYSTEM_PROMPT, parse=_parse_sentiment, max_tokens=256,
+    )
 
 
 def generate_prep(
@@ -273,14 +288,10 @@ def generate_prep(
             if performance_data.get("notes"):
                 parts.append(f"Notes: {performance_data['notes']}")
 
-        response = client.messages.create(
-            model=config.model, max_tokens=4096,
-            system=_PREP_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": _truncate("\n".join(parts))}],
+        return _process_meeting(
+            "generate_prep", "\n".join(parts), config, client,
+            system=_PREP_SYSTEM_PROMPT, parse=str,
         )
-        result = response.content[0].text
-        log_operation("generate_prep", result="success")
-        return result if result else None
-    except Exception:
-        logger.error("Error in generate_prep", exc_info=True)
+    except Exception as exc:
+        logger.error("Error in generate_prep (%s)", type(exc).__name__)
         return None
