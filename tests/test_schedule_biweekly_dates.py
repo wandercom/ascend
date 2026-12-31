@@ -21,8 +21,17 @@ from ascend.scheduler import _expand_field, compute_next_run, parse_cron, write_
 from tests.test_schedule import _capture, _capture_json, _init, isolated_home as isolated_home
 
 
+@pytest.fixture
+def _inherited_marker(request, monkeypatch):
+    # Simulate the parent process before _agent_home isolates the test.
+    name = getattr(request, "param", None)
+    if name is not None:
+        monkeypatch.setenv("ASCEND_BIWEEKLY_SCHEDULE", name)
+
+
 @pytest.fixture(autouse=True)
-def _agent_home(isolated_home, monkeypatch):
+def _agent_home(isolated_home, monkeypatch, _inherited_marker):
+    monkeypatch.delenv("ASCEND_BIWEEKLY_SCHEDULE", raising=False)
     monkeypatch.setattr("ascend.scheduler.Path.home", lambda: isolated_home.parent)
     monkeypatch.setattr("ascend.scheduler._find_ascend_path", lambda: "test-ascend")
 
@@ -212,6 +221,28 @@ def _launch(plist, home, when, *, login_tz="UTC"):
     )
     assert not result.stderr, (when, result.stderr)
     assert result.returncode == 0, (when, result.returncode)
+
+
+@pytest.mark.parametrize("_inherited_marker", ["roll-call", "other-job"], indirect=True)
+def test_manual_run_with_inherited_launch_marker(monkeypatch) -> None:
+    with patch("ascend.scheduler.subprocess.run"):
+        added = _add("Monday", "2026-03-22 10:00", launchd=True)
+    with _at("2026-03-30 08:00"):
+        ran = _capture_json(["schedule", "run", "roll-call"])
+    assert ran["error"] is None
+    assert _roster_runs() == ["2026-03-30 08:00"]
+    assert _stored()["next_run"] == ran["next_run"] == "2026-04-13 09:00"
+
+    # A marker installed explicitly after setup must still guard automatic runs.
+    plist = plistlib.loads(Path(added["plist"]).read_bytes())
+    for key, value in plist["EnvironmentVariables"].items():
+        monkeypatch.setenv(key, value)
+    with _at("2026-03-30 09:00"):
+        _capture(["schedule-run", "roll-call"])
+    assert _roster_runs() == ["2026-03-30 08:00"]
+    with _at("2026-04-13 09:00"):
+        _capture(["schedule-run", "roll-call"])
+    assert _roster_runs() == ["2026-03-30 08:00", "2026-04-13 09:00"]
 
 
 @pytest.mark.parametrize(("weekday", "expected"), [
