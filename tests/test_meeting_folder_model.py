@@ -48,23 +48,31 @@ def _command(*args: str, missing: bool = False) -> Any:
     return json.loads(out)
 
 
+def _folder_snapshot(conn: sqlite3.Connection) -> dict[str, dict[int, dict[str, Any]]]:
+    # Keep the meeting date in the duplicate key, but exclude SQLite's clock metadata.
+    stored = snapshot(conn)
+    for member in stored["members"].values():
+        del member["created_at"], member["updated_at"]
+    for meeting_row in stored["meetings"].values():
+        del meeting_row["created_at"]
+    return stored
+
+
 class Model:
     def __init__(self, home: Path, conn: sqlite3.Connection) -> None:
         self.home = home
         self.conn = conn
-        self.members = snapshot(conn)["members"]
+        self.members = _folder_snapshot(conn)["members"]
         self.rows: dict[tuple[str, int, str], dict[str, Any]] = {}
         self.copies: dict[str, bytes] = {}
 
     def check(self) -> None:
-        stored = snapshot(self.conn)
+        stored = _folder_snapshot(self.conn)
         assert stored["members"] == self.members
         assert stored["meeting_items"] == {}
         assert len(stored["meetings"]) == len(self.rows)
         for row in self.rows.values():
             actual = stored["meetings"][row["id"]]
-            # Only the database clock is unknown on first insertion.
-            row.setdefault("created_at", actual["created_at"])
             assert actual == row
         files = list(meeting.TRANSCRIPTS_DIR.glob("*"))
         assert all(path.is_file() and not path.is_symlink() for path in files)
@@ -227,6 +235,34 @@ def test_preview_folder(model: Model, preview_folder: Path) -> None:
     model.add("existing", DRAFT)
     model.preview(preview_folder, "a.TXT", "b.md")
     assert scan_directory(preview_folder) == [preview_folder / "a.TXT", preview_folder / "b.md"]
+
+
+@pytest.mark.parametrize("update", [
+    "UPDATE meetings SET created_at = datetime(created_at, '+1 second') WHERE member_id = 7",
+    "UPDATE members SET created_at = datetime(created_at, '+1 second') WHERE id = 7",
+    "UPDATE members SET updated_at = datetime(updated_at, '+1 second') WHERE id = 7",
+], ids=["meeting-created", "member-created", "member-updated"])
+def test_folder_model_ignores_database_timestamps(model: Model, update: str) -> None:
+    model.add("notes", DRAFT)
+    changed = model.conn.execute(update)
+    assert changed.rowcount == 1
+    model.check()
+
+
+@pytest.mark.parametrize("update", [
+    "UPDATE meetings SET date = '2032-04-06' WHERE member_id = 7",
+    "UPDATE meetings SET raw_text = 'Mint: changed' WHERE member_id = 7",
+    "UPDATE members SET title = 'Lead' WHERE id = 7",
+], ids=["meeting-date", "transcript", "member-title"])
+def test_folder_model_detects_row_changes(model: Model, update: str) -> None:
+    model.add("notes", DRAFT)
+    # Only the snapshot sees this uncommitted edit. CLI listings use separate connections.
+    changed = model.conn.execute(update)
+    assert changed.rowcount == 1
+    with pytest.raises(AssertionError):
+        model.check()
+    model.conn.rollback()
+    model.check()
 
 
 def test_import_link_only(model: Model, linked: Path) -> None:
