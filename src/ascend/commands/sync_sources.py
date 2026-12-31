@@ -10,22 +10,25 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from datetime import datetime, tzinfo
+from collections import defaultdict
+from datetime import datetime, timezone, tzinfo
 from typing import Any, Callable, Optional
 
 from pydantic import BaseModel, ConfigDict
 
 from ascend import clock
-from ascend.integrations import github_metrics, linear_window, window_snapshot
+from ascend.integrations import (
+    github_metrics, linear, linear_history, linear_window, window_snapshot,
+)
 from ascend.integrations.github_window import GithubRead, read_github
-from ascend.integrations.linear_history import read_linear_for_sync
 from ascend.integrations.linear_window import LinearRead, linear_setup
 from ascend.sync_state import advance_watermark, get_watermark
 from ascend.sync_windows import Window, WindowRequest, plan_window, read_request
 from ascend.worktime import iso_utc, parse_instant, workspace_zone
 
 _ROSTER_SQL = (
-    "SELECT id, name, github, email, personal_email FROM members WHERE status = 'active'"
+    "SELECT id, name, github, email, personal_email, "
+    "status IN ('active', 'pip', 'needs_attention') AS is_current FROM members"
 )
 
 
@@ -67,6 +70,7 @@ class SyncRun(BaseModel):
     run_start: datetime
     request: WindowRequest
     roster: list[dict[str, Any]]
+    excluded_names: list[str] = []
     member: Optional[dict[str, Any]] = None
     member_filter: Optional[str] = None
 
@@ -92,11 +96,19 @@ def start_run(
     zone = workspace_zone(config)
     run_start = clock.now()
     request = read_request(hours, since_text, run_start, zone)
-    roster = [dict(row) for row in conn.execute(_ROSTER_SQL).fetchall()]
+    # Freeze both the roster and the names that rule out false Linear matches.
+    roster = []
+    excluded_names = []
+    for row in conn.execute(_ROSTER_SQL):
+        entry = dict(row)
+        if entry.pop("is_current"):
+            roster.append(entry)
+        else:
+            excluded_names.append(entry["name"])
     member = resolve_member(member_filter, conn) if member_filter else None
     return SyncRun(
         conn=conn, config=config, zone=zone, run_start=run_start, request=request,
-        roster=roster, member=member, member_filter=member_filter,
+        roster=roster, excluded_names=excluded_names, member=member, member_filter=member_filter,
     )
 
 
@@ -130,19 +142,103 @@ def _crashed(exc: Exception) -> str:
 
 # -- Provider reads (one per run, shared by the sources that need them) --
 
+def _github_members(roster: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Only an address unique to one handle can override an author or coauthor name."""
+    members = [m.copy() for m in roster if m.get("github")]
+    owners: dict[str, set[str]] = defaultdict(set)
+    fields = ("email", "personal_email")
+    for member in members:
+        for key in fields:
+            address = str(member.get(key) or "").strip().lower()
+            member[key] = address or None
+            if address:
+                owners[address].add(member["github"])
+    # Leave shared addresses to the reader's handle and noreply matching rules.
+    for member in members:
+        for key in fields:
+            if member[key] and len(owners[member[key]]) > 1:
+                member[key] = None
+    return members
+
+
 def github_read(run: SyncRun, window: Window) -> GithubRead:
     """Read GitHub once for ``window``, for the whole roster."""
     if run.member_missing:
         return GithubRead(window=window, status="failed", reason=run.member_missing)
     try:
         return read_github(
-            [m for m in run.roster if m.get("github")],
+            _github_members(run.roster),
             str(run.config.repos_dir), run.config.github_org, window, run.run_start,
             log_timeout=run.config.git_log_timeout_seconds,
             workers=run.config.git_workers,
         )
     except Exception as exc:  # one source failing must not stop the others
         return GithubRead(window=window, status="failed", reason=_crashed(exc))
+
+
+def _linear_owner(issue: dict[str, Any], names: dict[str, Optional[str]]) -> Optional[str]:
+    """Prefer a full roster name, then a display name, then an unambiguous substring."""
+    assignee = issue.get("assignee") or {}
+    name = (assignee.get("name") or "").strip().lower()
+    display = (assignee.get("displayName") or "").strip().lower()
+    for value in (name, display):
+        if value in names:
+            return names[value]
+    # A shorter name inside a longer match adds no evidence for a second owner.
+    matches = [key for key in names if key in name or key in display]
+    if not matches:
+        return None
+    longest = max(matches, key=len)
+    return names[longest] if all(key in longest for key in matches) else None
+
+
+class _ExactName(str):
+    """Prevent linear._assignee_matches from matching a second member by substring."""
+
+    def lower(self) -> _ExactName:
+        return _ExactName(super().lower())
+
+    def __contains__(self, candidate: str) -> bool:
+        return candidate == self
+
+
+class _AssignedIssue(dict[str, Any]):
+    """Keep the provider payload for output and match the resolved owner in every slice."""
+
+    def __init__(self, issue: dict[str, Any], owner: str) -> None:
+        name = _ExactName(owner)
+        super().__init__(issue, assignee={"name": name, "displayName": name})
+        self.original = issue
+
+
+def _linear_history(
+    api_key: str, team: str, member: str, after: str, names: dict[str, Optional[str]],
+    found: set[tuple[Any, datetime]],
+) -> Optional[str]:
+    """Resolve the assignee before issue history is reduced to reopening times."""
+    variables: dict[str, Any] = {
+        "teamId": team, "assignee": member.strip(), "after": after, "first": 50,
+    }
+    seen: set[str] = set()
+    while True:
+        result = linear._graphql(api_key, linear_history._HISTORY_QUERY, variables)
+        data = result.get("issues") if isinstance(result, dict) else None
+        if not isinstance(data, dict):
+            return "missing or invalid issues response"
+        nodes = data.get("nodes")
+        if not isinstance(nodes, list):
+            return "missing or invalid issue list"
+        for issue in nodes:
+            if not isinstance(issue, dict) or _linear_owner(issue, names) != member:
+                continue
+            problem = linear_history._read_issue_history(api_key, issue, found)
+            if problem:
+                label = issue.get("identifier") or issue.get("id") or "unknown"
+                return f"issue {label}: {problem}"
+        cursor, problem = linear_history._next_cursor(data.get("pageInfo"), seen)
+        if cursor is None:
+            return problem
+        variables = {**variables, "cursor": cursor}
 
 
 def linear_read(run: SyncRun, window: Window) -> LinearRead:
@@ -152,9 +248,35 @@ def linear_read(run: SyncRun, window: Window) -> LinearRead:
         return LinearRead(status="not_configured", reason=missing)
     if run.member_missing:
         return LinearRead(status="failed", reason=run.member_missing, since=window.since)
-    names = [run.member["name"]] if run.member else [m["name"] for m in run.roster]
     try:
-        return read_linear_for_sync(api_key, team_ids, names, window.since)
+        roster = [m["name"] for m in run.roster]
+        targets = [run.member["name"]] if run.member else roster
+        requested = dict.fromkeys(name for name in targets if name.strip())
+        # Duplicate names cannot identify one person, even in a member-only run.
+        names: dict[str, Optional[str]] = {}
+        for name in roster + run.excluded_names:
+            key = name.strip().lower()
+            if key:
+                names[key] = name if key not in names else None
+        teams = list(dict.fromkeys(team_ids))
+        read = linear_window.read_linear(api_key, teams, [], window.since)
+        read.issues = [
+            _AssignedIssue(issue, owner) for issue in read.issues
+            if (owner := _linear_owner(issue, names)) is not None and owner in requested
+        ]
+        if read.status != "complete":
+            return read
+        after = window.since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        for member in requested:
+            found: set[tuple[Any, datetime]] = set()
+            for team in teams:
+                problem = _linear_history(api_key, team, member, after, names, found)
+                if problem:
+                    return linear_window._failed(
+                        read, f"team {team}, member {member}: history pagination failed: {problem}",
+                    )
+            read.reopens[member] = sorted(at for _, at in found)
+        return read
     except Exception as exc:
         return LinearRead(status="failed", reason=_crashed(exc), since=window.since)
 
@@ -201,7 +323,7 @@ def linear_source(run: SyncRun, read: LinearRead, window: Window) -> dict[str, A
         for issue in linear_window.member_issues(read, member["name"]):
             updated = parse_instant(issue.get("updatedAt"))
             if updated is None or window.contains(updated):
-                issues.append(issue)
+                issues.append(issue.original if isinstance(issue, _AssignedIssue) else issue)
         if issues or run.member:
             results.append({"member": member["name"], "issues": issues, "count": len(issues)})
     report = settle(run, "linear", window, read.status, read.reason)
