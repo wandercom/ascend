@@ -12,6 +12,7 @@ into a zero.
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -20,6 +21,13 @@ from pydantic import BaseModel
 from ascend.integrations import linear
 from ascend.sync_windows import Window
 from ascend.worktime import parse_instant
+
+# fromisoformat assumes midnight for a bare calendar or week date and can
+# mistake an offset (including Z expanded to +00:00) for the time of day.
+_DATE_WITHOUT_TIME = re.compile(
+    r"(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{4}-?W\d{2}(?:-?\d)?)"
+    r"Z?(?:[+\u2212-][\d:.,]+)?"
+)
 
 _HISTORY_QUERY = """
 query($teamId: ID!, $assignee: String!, $after: DateTimeOrDuration!, $first: Int!, $cursor: String) {
@@ -82,7 +90,11 @@ def read_linear(
         issues = linear.fetch_recent_issues(api_key, team_id, since)
         if getattr(issues, "coverage_complete", None) is not True:
             return _failed(read, f"team {team_id}: issue read failed or was cut short")
-        for issue in issues:
+        for position, issue in enumerate(issues, 1):
+            field = _invalid_timestamp(issue)
+            if field:
+                label = _issue_label(issue, position)
+                return _failed(read, f"team {team_id}, issue {label}: unreadable {field}")
             key = issue.get("id") or issue.get("identifier") or id(issue)
             if key not in seen:
                 seen.add(key)
@@ -99,6 +111,33 @@ def read_linear(
 def _failed(read: LinearRead, reason: str) -> LinearRead:
     read.status, read.reason = "failed", reason
     return read
+
+
+def _issue_label(issue: dict[str, Any], position: int) -> str:
+    for field in ("identifier", "id"):
+        value = issue.get(field)
+        if type(value) is int or (isinstance(value, str) and value.strip()):
+            return str(value)
+    return f"#{position}"
+
+
+def _issue_time(value: Any) -> Optional[datetime]:
+    if isinstance(value, str) and _DATE_WITHOUT_TIME.fullmatch(value.strip()):
+        return None
+    try:
+        return parse_instant(value)
+    except OverflowError:  # Applying the UTC offset can exceed datetime's range.
+        return None
+
+
+def _invalid_timestamp(issue: dict[str, Any]) -> Optional[str]:
+    """Check supplied timestamps before deduplication and member filtering."""
+    if "updatedAt" in issue and _issue_time(issue["updatedAt"]) is None:
+        return "updatedAt"
+    completed = issue.get("completedAt")
+    if completed is not None and is_completed(issue) and _issue_time(completed) is None:
+        return "completedAt"
+    return None
 
 
 def _read_reopens(
@@ -162,11 +201,11 @@ def slice_metrics(read: LinearRead, member_name: str, window: Window) -> dict[st
     """Event-derived Linear metrics for one member in ``window``."""
     completed = touched = bugs = 0
     for issue in member_issues(read, member_name):
-        updated = parse_instant(issue.get("updatedAt"))
-        if is_completed(issue) and window.contains(
-            parse_instant(issue.get("completedAt")) or updated
-        ):
-            completed += 1
+        updated = _issue_time(issue.get("updatedAt"))
+        if is_completed(issue):
+            completed_at = issue.get("completedAt")
+            if window.contains(updated if completed_at is None else _issue_time(completed_at)):
+                completed += 1
         if window.contains(updated):
             touched += 1
             bugs += 1 if _is_bug(issue) else 0
@@ -184,7 +223,7 @@ def readings(read: LinearRead, member_name: str, window: Window) -> dict[str, An
     updated since the window start."""
     count = 0
     for issue in member_issues(read, member_name):
-        updated = parse_instant(issue.get("updatedAt"))
-        if is_in_progress(issue) and (updated is None or updated >= window.since):
+        updated = _issue_time(issue.get("updatedAt"))
+        if is_in_progress(issue) and updated is not None and updated >= window.since:
             count += 1
     return {"issues_in_progress": count}
