@@ -246,9 +246,9 @@ count is only meaningful *after* tenure/level normalization and identity verific
 | Reviews given, co-authored | `integrations/github.py` | ✅ collected; surfaced in `coach-analyze` context (fixed 2026-06-12) |
 | Classified line counts (§10.1) | `integrations/codestats.py` + `github_metrics.py` | ✅ snapshot counts and test ratio |
 | Rework direction (§10.2) | `integrations/github_window.py` + `github_metrics.py` | ◐ file repairs counted in both directions, per-commit rate missing |
-| Human-review rate / self-merge rate (§10.3) | `integrations/github.py` + `github_metrics.py` | ◐ merge and zero-approval counts collected, rates still missing |
+| Human-review rate / self-merge rate (§10.3) | `integrations/github.py` + `github_metrics.py` | ◐ counts of all merges and those with no human approval observed at collection, rates still missing |
 | Cross-boundary review reach (§10.4) | `integrations/github_metrics.py` | ◐ cross-repo count and review criticality, estimated home repo |
-| Foundation share (§10.5) | `integrations/github_metrics.py` | ◐ first-touch counts, file creation unverified |
+| Foundation share (§10.5) | `integrations/github_metrics.py` | ◐ first touches by roster members counted, file creation unverified |
 | Issues completed/in-progress | `integrations/linear.py` | ✅ collected |
 | Bug-fix share | `linear.bug_share()` | ✅ collected into snapshot (2026-06-12) |
 | Stale-hours, rotting PRs, PR cycle p85 | `github.compute_flow_metrics()` | ✅ wired into snapshot (2026-06-12) |
@@ -310,21 +310,38 @@ below from both the per-person metrics and the cohort comparisons required by §
 
 2. **Rework direction.** For each file in a fix-flagged commit, the collector checks the
    immediately preceding touch of the same repo and path within 14 days. It counts each
-   match in the repair's slice and ignores self-repairs. To measure rework per 100 commits,
-   count each original commit once if someone else repaired one or more of its files.
+   match in the repair's slice and ignores self-repairs and unmatched prior authors.
+   If the fixer is unmatched, only the prior author gets a count.
 
-   Luma repairs a file two days after Neri changed it. Neri gets `fixed_by_others = 1`
-   and Luma gets `fixes_others = 1`.
+   Luma repairs a file two days after Neri changed it. Each person gets one count.
 
-3. **Human-review rate / self-merge rate.** Exclude bots (§1.5, Gate 4). A comment alone
-   doesn't count as approval. Of Tavi's two merged PRs, one has zero human approvals and
-   the other has one. The snapshot stores `prs_merged = 2` and
-   `prs_merged_without_human_approval = 1`.
+   | Member | Snapshot field | Count |
+   |--------|----------------|------:|
+   | Neri | `fixed_by_others` | 1 |
+   | Luma | `fixes_others` | 1 |
 
-   For the zero-approval rate, sum both counts over the same period, then divide
-   `prs_merged_without_human_approval / prs_merged` (1/2 = 50%). Report the complementary
-   share with human approval as a separate governance measure. With no merges, both rates
-   are undefined. To verify a self-merge, compare the PR's author with whoever merged it.
+   Stored file counts alone cannot give the rate per 100 commits. One original commit
+   can have several files repaired, and an intervening touch can change who gets credit.
+   For each author, follow every distinct original commit in the period for a full 14 days,
+   even past the period end. Count an original once if someone else lands a fix-flagged
+   change on any of its files in that time. Divide by the author's total number of distinct
+   commits in the period and multiply by 100. If any commit lacks full follow-up, flag
+   the gap and defer the rate. With no commits the rate is undefined.
+
+3. **Human-review rate / self-merge rate.** GitHub's `latestReviews` shows the review
+   state at collection time. Ascend counts `APPROVED` entries with a reviewer login
+   after filtering out bots (§1.5, Gate 4). A comment alone doesn't count. Of Tavi's two
+   merged PRs, one has zero observed human approvals and the other has one. The snapshot stores
+   `prs_merged = 2` and `prs_merged_without_human_approval = 1`.
+
+   For the observed zero-approval rate, sum both counts for the same author and period,
+   then divide `prs_merged_without_human_approval / prs_merged` (1/2 = 50%). Report the
+   complementary share with observed human approval as a separate governance measure.
+   With no merges, both rates are undefined.
+
+   Review state can change after merge. To verify approval at merge, reconstruct review
+   history through `mergedAt`, including dismissals. To verify a self-merge, compare
+   the PR's author with whoever merged it.
 
 4. **Cross-boundary review reach.** The reviewer's estimated home repo is where they gave
    the most reviews in the slice. `reviews_cross_repo` counts reviews elsewhere. Vela gives
@@ -336,9 +353,10 @@ below from both the per-person metrics and the cohort comparisons required by §
    of others' PRs, both at home and elsewhere. Divide by `reviews_given` and round to two
    decimals for `review_avg_criticality`. With no reviews the stored average defaults to 0.0.
 
-5. **Foundation share.** For each repo and path, `files_touched` credits the first
-   identifiable author in the slice. `foundation_files` counts the subset another author
-   later touches in that slice.
+5. **Foundation share.** For each repo and path, `files_touched` credits the first author
+   who matches a roster member in the slice. `foundation_files` counts that file once
+   if a later touch in the same slice resolves to a different roster member. Unmatched
+   authors and repeat touches by the same member add nothing.
 
    Sori touches two files first and Mavi later touches one of them in the same slice.
    Sori has `files_touched = 2` and `foundation_files = 1`. The ratio (1/2) is a proxy.
