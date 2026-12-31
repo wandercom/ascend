@@ -8,6 +8,7 @@ import pytest
 from ascend.db import init_db
 from ascend.integrations.window_snapshot import blank_metrics
 from ascend.snapshot_days import score_of
+from ascend.worktime import days_ago
 from tests.test_reports import (
     _add_snapshot,
     _capture,
@@ -48,6 +49,56 @@ def test_team_lists_primary_member_without_snapshots(roster: Path) -> None:
     assert "# Team Report — Dune" in output
     assert "**Members:** 1" in output
     assert "| Iri " in output
+
+
+@pytest.mark.parametrize(("score", "flag", "status", "average"), [
+    (None, None, "Quiet", 0.0),
+    (None, "pto", "PTO", 0.0),
+    (15.0, None, "Active", 15.0),
+])
+def test_team_primary_member_snapshot_score(
+    roster: Path, score: float | None, flag: str | None, status: str, average: float,
+) -> None:
+    iri = _capture_json(["roster", "add", "Iri", "--team", "Dune"])
+    if flag:
+        _capture(["roster", "flag", "Iri", flag])
+    today = days_ago(0)
+    _add_snapshot(roster, iri["id"], today, {"commits_count": 3}, score)
+
+    args = ["report", "team", "--team", "Dune", "--from", today, "--to", today]
+    data = _capture_json(args)
+    assert data["member_count"] == 1
+    assert data["total_commits"] == 3
+    assert data["avg_score"] == average
+    member, = data["members"]
+    assert member["member"] == "Iri"
+    assert member["snapshots"] == 1
+    assert member["commits"] == 3
+    assert member["status"] == status
+    assert member["avg_score"] == average
+
+
+def test_team_counts_unscored_day_without_changing_performance(roster: Path) -> None:
+    iri = _capture_json(["roster", "add", "Iri", "--team", "Dune"])
+    yesterday, today = days_ago(1), days_ago(0)
+    metrics = blank_metrics({"github": "observed", "linear": "observed"})
+    metrics["commits_count"] = 3
+    _add_snapshot(roster, iri["id"], yesterday, metrics, None)
+    _snapshot(roster, iri["id"], today, commits_count=10, prs_merged=1)
+
+    filters = ["--team", "17", "--from", yesterday, "--to", today]
+    team = _capture_json(["report", "team", *filters])
+    member, = team["members"]
+    assert member["snapshots"] == 2
+    assert member["status"] == "On Track"
+    assert member["avg_score"] == team["avg_score"] == 7.5
+    assert member["commits"] == team["total_commits"] == 13
+    assert member["prs_merged"] == team["total_prs_merged"] == 1
+
+    performance = _capture_json(["report", "performance", *filters])
+    assert performance["metrics"]["commits_count"] == 13
+    assert performance["status"] == "Unknown"
+    assert performance["avg_score"] is None
 
 
 def test_performance_by_team_id_for_one_day(roster: Path) -> None:

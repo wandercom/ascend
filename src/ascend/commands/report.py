@@ -181,7 +181,7 @@ def _member_status(snapshots: list[dict], flags: list[str]) -> str:
     recent = [s for s in snapshots if s["date"] >= days_ago(7)]
     if not recent:
         return "Quiet"
-    avg_score = sum(s.get("score", 0) for s in recent) / len(recent)
+    avg_score = sum(s.get("score") or 0 for s in recent) / len(recent)
     if avg_score >= 15:
         return "Active"
     elif avg_score >= 5:
@@ -435,7 +435,10 @@ def cmd_report_team(args: argparse.Namespace) -> None:
         totals = _aggregate_metrics(snapshots)
         velocity = _compute_velocity(snapshots)
         status = _member_status(snapshots, flags)
-        avg_score = round(sum(s["score"] for s in snapshots) / len(snapshots), 1) if snapshots else 0
+        avg_score = (
+            round(sum(s["score"] or 0 for s in snapshots) / len(snapshots), 1)
+            if snapshots else 0
+        )
         member_reports.append({
             "member": m["name"],
             "status": status,
