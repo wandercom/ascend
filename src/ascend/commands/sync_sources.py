@@ -10,24 +10,22 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from datetime import datetime, tzinfo
+from collections import defaultdict
+from datetime import datetime, timezone, tzinfo
 from typing import Any, Callable, Optional
 
 from pydantic import BaseModel, ConfigDict
 
 from ascend import clock
-from ascend.integrations import github_metrics, linear_window, window_snapshot
+from ascend.analysis.peer_comparison import _CURRENT_STATUSES
+from ascend.integrations import github_metrics, linear, linear_window, window_snapshot
 from ascend.integrations.github_window import GithubRead, read_github
-from ascend.integrations.linear_history import read_linear_for_sync
 from ascend.integrations.linear_window import LinearRead, linear_setup
 from ascend.sync_state import advance_watermark, get_watermark
 from ascend.sync_windows import Window, WindowRequest, plan_window, read_request
 from ascend.worktime import iso_utc, parse_instant, workspace_zone
 
-_ROSTER_SQL = (
-    "SELECT id, name, github, email, personal_email FROM members "
-    "WHERE LOWER(TRIM(status)) IN ('active', 'pip', 'needs_attention')"
-)
+_ROSTER_SQL = "SELECT id, name, github, email, personal_email, status FROM members"
 
 
 class SourceReport(BaseModel):
@@ -93,7 +91,11 @@ def start_run(
     zone = workspace_zone(config)
     run_start = clock.now()
     request = read_request(hours, since_text, run_start, zone)
-    roster = [dict(row) for row in conn.execute(_ROSTER_SQL).fetchall()]
+    roster = []
+    for row in conn.execute(_ROSTER_SQL):
+        profile = dict(row)
+        if (profile.pop("status") or "").strip().lower() in _CURRENT_STATUSES:
+            roster.append(profile)
     member = resolve_member(member_filter, conn) if member_filter else None
     return SyncRun(
         conn=conn, config=config, zone=zone, run_start=run_start, request=request,
@@ -131,19 +133,105 @@ def _crashed(exc: Exception) -> str:
 
 # -- Provider reads (one per run, shared by the sources that need them) --
 
+def _github_members(roster: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Only unambiguous aliases should take precedence over a matching handle."""
+    members = [m.copy() for m in roster if m.get("github")]
+    aliases: dict[str, list[tuple[dict[str, Any], str]]] = defaultdict(list)
+    for member in members:
+        for key in ("email", "personal_email"):
+            address = (member.get(key) or "").strip().lower()
+            if address:
+                aliases[address].append((member, key))
+    for entries in aliases.values():
+        if len({member["github"] for member, _ in entries}) > 1:
+            for member, key in entries:
+                member[key] = None
+    return members
+
+
 def github_read(run: SyncRun, window: Window) -> GithubRead:
     """Read GitHub once for ``window``, for the whole roster."""
     if run.member_missing:
         return GithubRead(window=window, status="failed", reason=run.member_missing)
     try:
         return read_github(
-            [m for m in run.roster if m.get("github")],
+            _github_members(run.roster),
             str(run.config.repos_dir), run.config.github_org, window, run.run_start,
             log_timeout=run.config.git_log_timeout_seconds,
             workers=run.config.git_workers,
         )
     except Exception as exc:  # one source failing must not stop the others
         return GithubRead(window=window, status="failed", reason=_crashed(exc))
+
+
+class _ExactName(str):
+    """A resolved name must match as a whole even in Linear's substring matcher."""
+
+    def lower(self) -> _ExactName:
+        return _ExactName(super().lower())
+
+    def __contains__(self, name: str, /) -> bool:
+        return self == name
+
+
+def _assignees(issue: dict[str, Any], roster: set[str], targets: set[str]) -> set[str]:
+    """Resolve an exact match against the full roster before filtering to this read."""
+    assignee = issue.get("assignee") or {}
+    exact = roster.intersection(
+        (assignee.get(key) or "").lower() for key in ("name", "displayName")
+    )
+    if len(exact) == 1:
+        return exact & targets
+    return {name for name in targets if linear._assignee_matches(issue, name)}
+
+
+def _read_reopens(
+    api_key: str, team: str, member: str, after: str, roster: set[str],
+    found: set[tuple[Any, datetime]],
+) -> Optional[str]:
+    """Resolve each history page before linear_history would discard its assignees."""
+    # Keep the pagination checks in step with linear_history._read_reopens.
+    # An issue can change owners between the recent issue and history reads.
+    target = {member.lower()}
+    variables: dict[str, Any] = {
+        "teamId": team, "assignee": member, "after": after, "first": 50,
+    }
+    seen: set[str] = set()
+    while True:
+        result = linear._graphql(api_key, linear_window._HISTORY_QUERY, variables)
+        data = result.get("issues") if isinstance(result, dict) else None
+        if not isinstance(data, dict):
+            return "missing or invalid issues response"
+        nodes = data.get("nodes")
+        if not isinstance(nodes, list):
+            return "missing or invalid issue list"
+        for issue in nodes:
+            if not isinstance(issue, dict) or not _assignees(issue, roster, target):
+                continue
+            key = issue.get("id") or issue.get("identifier") or id(issue)
+            for node in (issue.get("history") or {}).get("nodes") or []:
+                at = linear_window._reopened_at(node)
+                if at is not None:
+                    found.add((key, at))
+
+        page = data.get("pageInfo")
+        if not isinstance(page, dict):
+            return "missing or invalid pageInfo"
+        if page.get("hasNextPage") is False:
+            return None
+        if page.get("hasNextPage") is not True:
+            return "missing or invalid hasNextPage"
+        cursor = page.get("endCursor")
+        if cursor is None:
+            return "missing endCursor"
+        if not isinstance(cursor, str):
+            return "invalid endCursor (expected a string)"
+        if not cursor.strip():
+            return "blank endCursor"
+        if cursor in seen:
+            return "repeated endCursor"
+        seen.add(cursor)
+        variables = {**variables, "cursor": cursor}
 
 
 def linear_read(run: SyncRun, window: Window) -> LinearRead:
@@ -153,9 +241,33 @@ def linear_read(run: SyncRun, window: Window) -> LinearRead:
         return LinearRead(status="not_configured", reason=missing)
     if run.member_missing:
         return LinearRead(status="failed", reason=run.member_missing, since=window.since)
-    names = [run.member["name"]] if run.member else [m["name"] for m in run.roster]
     try:
-        return read_linear_for_sync(api_key, team_ids, names, window.since)
+        members = [run.member] if run.member else run.roster
+        names = [m["name"] for m in members if m["name"].strip()]
+        targets = {name.lower() for name in names}
+        roster = targets | {m["name"].lower() for m in run.roster if m["name"].strip()}
+        teams = list(dict.fromkeys(team_ids))
+        read = linear_window.read_linear(api_key, teams, [], window.since)
+        # Both snapshot writers use the window reader's substring matcher.
+        # Bind the resolved names once and keep the provider payload for JSON.
+        read.issues = [
+            {**issue, "assignee": {"name": label, "displayName": label}, "_original": issue}
+            for issue in read.issues
+            for label in map(_ExactName, _assignees(issue, roster, targets))
+        ]
+        if read.status != "complete":
+            return read
+        after = window.since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        for name in dict.fromkeys(names):
+            found: set[tuple[Any, datetime]] = set()
+            for team in teams:
+                problem = _read_reopens(api_key, team, name, after, roster, found)
+                if problem:
+                    return linear_window._failed(
+                        read, f"team {team}, member {name}: history pagination failed: {problem}",
+                    )
+            read.reopens[name] = sorted(at for _, at in found)
+        return read
     except Exception as exc:
         return LinearRead(status="failed", reason=_crashed(exc), since=window.since)
 
@@ -202,7 +314,7 @@ def linear_source(run: SyncRun, read: LinearRead, window: Window) -> dict[str, A
         for issue in linear_window.member_issues(read, member["name"]):
             updated = parse_instant(issue.get("updatedAt"))
             if updated is None or window.contains(updated):
-                issues.append(issue)
+                issues.append(issue.get("_original", issue))
         if issues or run.member:
             results.append({"member": member["name"], "issues": issues, "count": len(issues)})
     report = settle(run, "linear", window, read.status, read.reason)
