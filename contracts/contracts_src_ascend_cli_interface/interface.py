@@ -1,5 +1,5 @@
 # === Ascend CLI Interface (contracts_src_ascend_cli_interface) v1 ===
-#  Dependencies: argparse, sys, ascend, ascend.commands.init, ascend.commands.roster, ascend.commands.team, ascend.commands.meeting, ascend.commands.sync, ascend.commands.report, ascend.commands.plan, ascend.commands.coach, ascend.commands.schedule, ascend.tui.app
+#  Dependencies: argparse, sys, ascend, ascend.commands.init, ascend.commands.roster, ascend.commands.team, ascend.commands.meeting, ascend.commands.sync, ascend.commands.delivery, ascend.commands.report, ascend.commands.plan, ascend.commands.coach, ascend.commands.schedule, ascend.tui.app
 # Command-line interface for Ascend, an AI-powered engineering management tool. Provides flat subcommand architecture for managing teams, meetings, performance reports, goals, and integrations. Supports space-separated commands (e.g., 'roster list') by rewriting them to hyphenated form (e.g., 'roster-list'). Handles argument parsing and lazy loading of command handlers.
 
 from __future__ import annotations
@@ -48,12 +48,13 @@ def _rewrite_args(
 
 def main(
     argv: list[str] | None = None,
-) -> None:
+) -> int | None:
     """
     CLI entry point. Parses command line arguments, rewrites space-separated commands to hyphenated form, and dispatches to appropriate command handler. Imports command handlers lazily to optimize startup time. Exits with code 1 if no command is provided.
 
     Postconditions:
       - Command handler is invoked for valid commands
+      - Returns 1 if 'plan-goal-update' cannot find the goal and None otherwise
       - Help is printed if no command provided
       - Process exits with code 1 for missing or unknown commands
 

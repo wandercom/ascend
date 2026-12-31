@@ -87,7 +87,7 @@
           "validators": []
         }
       ],
-      "output_type": "None",
+      "output_type": "int | None",
       "error_cases": [
         {
           "name": "no_command_provided",
@@ -109,6 +109,7 @@
       "preconditions": [],
       "postconditions": [
         "Command handler is invoked for valid commands",
+        "Returns 1 if 'plan-goal-update' cannot find the goal and None otherwise",
         "Help is printed if no command provided",
         "Process exits with code 1 for missing or unknown commands"
       ],
@@ -149,6 +150,7 @@
     "ascend.commands.team",
     "ascend.commands.meeting",
     "ascend.commands.sync",
+    "ascend.commands.delivery",
     "ascend.commands.report",
     "ascend.commands.plan",
     "ascend.commands.coach",

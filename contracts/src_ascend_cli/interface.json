@@ -78,12 +78,13 @@
           "validators": []
         }
       ],
-      "output_type": "None",
+      "output_type": "int | None",
       "error_cases": [],
       "preconditions": [],
       "postconditions": [
         "If no command specified, prints help and exits with code 1",
         "If command is recognized, imports and invokes corresponding handler function",
+        "Returns 1 if 'plan-goal-update' cannot find the goal and None otherwise",
         "If command is unrecognized, prints help and exits with code 1"
       ],
       "idempotent": false,
@@ -118,7 +119,18 @@
   "dependencies": [
     "argparse",
     "sys",
-    "ascend"
+    "ascend",
+    "ascend.commands.init",
+    "ascend.commands.roster",
+    "ascend.commands.team",
+    "ascend.commands.meeting",
+    "ascend.commands.sync",
+    "ascend.commands.delivery",
+    "ascend.commands.report",
+    "ascend.commands.plan",
+    "ascend.commands.coach",
+    "ascend.commands.schedule",
+    "ascend.tui.app"
   ],
   "dependency_contracts": {
     "ascend.commands.init": [
@@ -160,6 +172,9 @@
       "cmd_sync_snapshot",
       "cmd_sync_backfill"
     ],
+    "ascend.commands.delivery": [
+      "cmd_report_delivery"
+    ],
     "ascend.commands.report": [
       "cmd_report_performance",
       "cmd_report_team",
@@ -179,10 +194,14 @@
       "cmd_plan_career"
     ],
     "ascend.commands.coach": [
+      "cmd_report_analysis",
       "cmd_coach_analyze",
       "cmd_coach_risks",
       "cmd_coach_star",
-      "cmd_coach_suggest"
+      "cmd_coach_suggest",
+      "cmd_coach_outliers",
+      "cmd_coach_investigate",
+      "cmd_coach_audit"
     ],
     "ascend.commands.schedule": [
       "cmd_schedule_list",
