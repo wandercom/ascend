@@ -109,33 +109,12 @@ def _read_reopens(
 
     Returns False when any page could not be read.
     """
+    # Import locally because the sync reader uses this module's query and parser.
+    from ascend.integrations import linear_history
+
     since_text = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    member_lower = member_name.lower()
-    cursor: Optional[str] = None
-    seen_cursors: set[str] = set()
-    while True:
-        variables: dict[str, Any] = {
-            "teamId": team_id, "assignee": member_name, "after": since_text, "first": 50,
-        }
-        if cursor:
-            variables["cursor"] = cursor
-        result = linear._graphql(api_key, _HISTORY_QUERY, variables)
-        data = result.get("issues") if isinstance(result, dict) else None
-        if not isinstance(data, dict):
-            return False
-        for issue in data.get("nodes") or []:
-            if not isinstance(issue, dict) or not linear._assignee_matches(issue, member_lower):
-                continue
-            key = issue.get("id") or issue.get("identifier") or id(issue)
-            for node in (issue.get("history") or {}).get("nodes") or []:
-                at = _reopened_at(node)
-                if at is not None:
-                    found.add((key, at))
-        page = data.get("pageInfo") or {}
-        cursor = page.get("endCursor") if page.get("hasNextPage") else None
-        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
-            return True
-        seen_cursors.add(cursor)
+    problem = linear_history._read_reopens(api_key, team_id, member_name, since_text, found)
+    return problem is None
 
 
 def _reopened_at(node: Any) -> Optional[datetime]:
