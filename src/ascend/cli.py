@@ -5,14 +5,16 @@ from __future__ import annotations
 import argparse
 import math
 import sys
-from contextlib import closing, nullcontext, redirect_stdout
-from io import StringIO
-from threading import RLock
+from contextlib import closing, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
+from threading import Lock
+from typing import Callable, Iterator
 
 from ascend import __version__
 
 
-_CONFIG_SHOW_LOCK = RLock()
+_CONFIG_SHOW_LOCK = Lock()
+_CONFIG_OUTPUT: ContextVar[_ConfigShowRenderer | None] = ContextVar("config_output", default=None)
 _SINCE_HELP = (
     "Start the window at TIME: an ISO date (2026-12-01, start of that day in the "
     "workspace time zone) or an ISO date-time (2026-12-01T08:00:00Z). Not with --hours."
@@ -525,6 +527,56 @@ def _resolve_roster_team(team: str) -> int | None:
         ).fetchone()[0]
 
 
+class _ConfigShowRenderer:
+    """Use the clipboard only for the config show call that requested it."""
+
+    def __init__(self, original: Callable[..., None]) -> None:
+        self.original = original
+        self.users = 0
+
+    def __call__(self, *args, **kwargs) -> None:
+        if _CONFIG_OUTPUT.get() is not self:
+            self.original(*args, **kwargs)
+        elif kwargs.get("json_mode"):
+            self.original(*args, copy=True, **kwargs)
+        else:
+            self._print_and_copy(*args, **kwargs)
+
+    def _print_and_copy(self, text: str, **kwargs) -> None:
+        from ascend.output import copy_to_clipboard
+
+        self.original(text, **kwargs)
+        # A YAML escape may print successfully but fail the clipboard's UTF-8 encoding.
+        with suppress(UnicodeEncodeError):
+            copy_to_clipboard(text)
+
+
+@contextmanager
+def _copy_config_output(json_mode: bool) -> Iterator[None]:
+    """Adapt the handler's imported renderer while copies are in progress."""
+    from ascend.commands import init
+
+    # Keep stdout intact. The handler supplies the plain text or JSON data
+    # before the output module applies terminal colors or prints a newline.
+    name = "render_output" if json_mode else "print_report"
+    with _CONFIG_SHOW_LOCK:
+        renderer = getattr(init, name)
+        if not isinstance(renderer, _ConfigShowRenderer):
+            renderer = _ConfigShowRenderer(renderer)
+            setattr(init, name, renderer)
+        renderer.users += 1
+
+    token = _CONFIG_OUTPUT.set(renderer)
+    try:
+        yield
+    finally:
+        _CONFIG_OUTPUT.reset(token)
+        with _CONFIG_SHOW_LOCK:
+            renderer.users -= 1
+            if not renderer.users:
+                setattr(init, name, renderer.original)
+
+
 def main(argv: list[str] | None = None) -> int | None:
     """CLI entry point.
 
@@ -535,10 +587,15 @@ def main(argv: list[str] | None = None) -> int | None:
     from ascend.config import ConfigError
     from ascend.output import exit_with_error
     from ascend.worktime import TimeError
+
+    # Nested CLI invocations must not inherit a caller's clipboard request.
+    token = _CONFIG_OUTPUT.set(None)
     try:
         return _dispatch(argv)
     except (TimeError, ConfigError) as exc:
         exit_with_error(str(exc))
+    finally:
+        _CONFIG_OUTPUT.reset(token)
 
 
 def _dispatch(argv: list[str] | None = None) -> int | None:
@@ -564,18 +621,8 @@ def _dispatch(argv: list[str] | None = None) -> int | None:
 
     elif args.command == "config-show":
         from ascend.commands.init import cmd_config_show
-        from ascend.output import copy_to_clipboard, print_report
-
-        # Keep concurrent config shows out of each other's stdout capture.
-        with _CONFIG_SHOW_LOCK:
-            capture = redirect_stdout(StringIO()) if args.copy else nullcontext()
-            with capture as output:
-                cmd_config_show(args)
-            if output is None:
-                return
-            text = output.getvalue().removesuffix("\n")
-            print_report(text, use_color=False if args.json else None)
-        copy_to_clipboard(text)
+        with _copy_config_output(args.json) if args.copy else nullcontext():
+            cmd_config_show(args)
 
     elif args.command == "config-set":
         from ascend.commands.init import cmd_config_set
