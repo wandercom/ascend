@@ -1,5 +1,5 @@
 # === Ascend CLI Parser and Entry Point (src_ascend_cli) v1 ===
-#  Dependencies: argparse, sys, ascend
+#  Dependencies: argparse, sys, ascend, ascend.commands.init, ascend.commands.roster, ascend.commands.team, ascend.commands.meeting, ascend.commands.sync, ascend.commands.delivery, ascend.commands.report, ascend.commands.plan, ascend.commands.coach, ascend.commands.schedule, ascend.tui.app
 # Command-line interface for Ascend engineering management tool. Builds argument parser with 50+ subcommands for roster, team, meeting, sync, report, plan, coach, and schedule operations. Rewrites space-separated commands to hyphenated form and dispatches to command handlers via lazy imports.
 
 from __future__ import annotations
@@ -51,13 +51,14 @@ def _rewrite_args(
 
 def main(
     argv: list[str] | None = None,
-) -> None:
+) -> int | None:
     """
     Main CLI entry point. Builds parser, rewrites arguments, parses them, and dispatches to the appropriate command handler via lazy import. Exits with code 1 if no command is specified or command is unrecognized.
 
     Postconditions:
       - If no command specified, prints help and exits with code 1
       - If command is recognized, imports and invokes corresponding handler function
+      - Returns 1 if 'plan-goal-update' cannot find the goal and None otherwise
       - If command is unrecognized, prints help and exits with code 1
 
     Side effects: Calls parser.print_help() when no command is given or command is invalid, Calls sys.exit(1) when no command is given or command is invalid, Dynamically imports command handler modules based on parsed command, Invokes command handler function with parsed args, For 'tui' command, instantiates and runs AscendApp
