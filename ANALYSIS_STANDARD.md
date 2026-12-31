@@ -244,6 +244,11 @@ count is only meaningful *after* tenure/level normalization and identity verific
 |-----------|--------|----------------|
 | Commits, merged/open PRs | `integrations/github.py` | ✅ collected |
 | Reviews given, co-authored | `integrations/github.py` | ✅ collected; surfaced in `coach-analyze` context (fixed 2026-06-12) |
+| Classified line counts (§10.1) | `integrations/codestats.py` + `github_metrics.py` | ✅ snapshot counts and test ratio |
+| Rework direction (§10.2) | `integrations/github_window.py` + `github_metrics.py` | ◐ file repairs counted in both directions, per-commit rate missing |
+| Human-review rate / self-merge rate (§10.3) | `integrations/github.py` + `github_metrics.py` | ◐ counts of all merges and those with no human approval observed at collection, rates still missing |
+| Cross-boundary review reach (§10.4) | `integrations/github_metrics.py` | ◐ cross-repo count and review criticality, estimated home repo |
+| Foundation share (§10.5) | `integrations/github_metrics.py` | ◐ first touches by roster members counted, file creation unverified |
 | Issues completed/in-progress | `integrations/linear.py` | ✅ collected |
 | Bug-fix share | `linear.bug_share()` | ✅ collected into snapshot (2026-06-12) |
 | Stale-hours, rotting PRs, PR cycle p85 | `github.compute_flow_metrics()` | ✅ wired into snapshot (2026-06-12) |
@@ -252,16 +257,16 @@ count is only meaningful *after* tenure/level normalization and identity verific
 | Outlier detection (cohort z-score) | `analysis/outliers.py` + `coach-outliers` | ✅ Mirror-correct; no positional bottom-N |
 | Investigation + misfire audit (§8/§9) | `analysis/investigation.py` + `coach-investigate`/`coach-audit` | ✅ implemented |
 | Per-level band + tenure/ramp | `coach._parse_level` + `github.first_commit_date`/`tenure_weeks` | ✅ at analysis time |
-| System-criticality class | `analysis/cohorts.py` + `criticality:<class>` member flag | ◐ default map + opt-in flag; **auto-detection per repo TODO** |
+| System-criticality class | `analysis/cohorts.py` + `criticality:<class>` member flag | ◐ review weights use repo names, member cohorts still use the opt-in flag |
 | Reverts / CFR | `tools/scripts/.../dora-attribution` | ⛔ external — informational only (§1.D), intentionally not leaned on |
 | **Catchable errors** | review-comment / CI-failure / test-gap signals | ⛔ **not yet collected** — `coach-outliers` reports this as a data gap (§0.4), does not proxy it |
 | Work-novelty tag | repo-age / new-file-ratio heuristic | ◐ `cohorts.novelty_score()` exists; **not yet fed from a collector** (defaults to 0.0 with caveat) |
 
-**Remaining collector work:** catchable-error signal; per-repo auto-detection of
-system-criticality and work-novelty (today: criticality via opt-in member flag, novelty
-inactive). Until a row is wired, deeper analyses flag that dimension as "not in context"
-per §0.4 rather than infer it — `coach-outliers` does exactly this for catchable-errors,
-tenure-unknown, and criticality-unknown.
+**Remaining collector work** includes detecting catchable errors, tagging work novelty
+per repo and deriving each member's criticality from their repos. When a dimension is missing
+from the analysis, flag it as "not in context" and lower confidence (§0.4). Never infer it
+from adjacent metrics. `coach-outliers` flags catchable errors, unknown tenure and unknown
+criticality this way.
 
 ---
 
@@ -282,26 +287,81 @@ analysis, not the analyst.
 
 ---
 
-## 10. Metrics still missing from the pipeline  *(added 2026-09-01)*
+## 10. GitHub snapshot metrics and reporting gaps  *(added 2026-09-01)*
 
-Collected today: commits, PRs open/merged, issues completed, reviews given, co-authored commits,
-stale hours, rotting PRs, cycle p85, bug share, reopened.
+`integrations/window_snapshot.py` stores these fields per person and time slice in
+`performance_snapshots.metrics`. Check that `source_availability` marks GitHub as
+`observed` before interpreting a zero (§0.4). To check the examples offline, pass
+synthetic `GithubRead` events and a `Window` to `github_metrics.slice_metrics()`.
 
-**Required by this standard but not yet collected:**
+The primary report (`report-analysis` in `commands/coach.py`) shows `reviews_given` and
+merges per week. Its JSON also includes `prs_merged`. It still omits the five breakdowns
+below from both the per-person metrics and the cohort comparisons required by §0.5.
 
-1. **Classified line counts** (prod / test / fixture / generated / data). `integrations/github.py`
-   collects no line counts at all, so "how much real code" is unmeasurable. Highest-value gap.
-2. **Rework direction** — for each commit, whether a *fix*-flagged commit by someone else lands on
-   the same file within 14 days. This was the strongest negative discriminator in the Sep 2026
-   run (0% for the cleanest engineer, 31.1 per 100 commits for the weakest) and beat every volume
-   metric. Needs a file-touch index across the window.
-3. **Human-review rate / self-merge rate** — merged with zero human approval. The governance
-   signal, and the explanation for several individual findings.
-4. **Cross-boundary review reach** — `reviews_given` is currently a flat count. Weight it by
-   whether the reviewed PR is outside the reviewer's home repo, and by the criticality of that
-   repo. A reviewer with 956 reviews at 9% cross-repo and average criticality 1.10 is not
-   multiplying at the same altitude as one at 93% cross-repo and 2.75.
-5. **Foundation share** — files a person created that others subsequently built on.
+1. **Classified line counts.** Classify files before counting (§1.5, Gate 1). Divide test
+   additions by total production and test additions and round to three decimals. The
+   snapshot tracks production deletions in `prod_lines_deleted` and groups fixtures with
+   generated files in `generated_lines_added`. Data, config, docs and other files have no
+   separate snapshot totals.
 
-`analysis/cohorts.py:DEFAULT_CRITICALITY` is sound and should be the single source for
-criticality weighting once (2)-(4) exist.
+   Adding 8 lines to `src/kite.py` and 2 to `tests/test_kite.py` gives `prod_lines_added = 8`,
+   `test_lines_added = 2` and `test_ratio = 0.2` (2 / (8 + 2)). With no authored additions
+   the stored ratio is 0.0.
+
+2. **Rework direction.** For each file in a fix-flagged commit, the collector checks the
+   immediately preceding touch of the same repo and path within 14 days. It counts each
+   match in the repair's slice and ignores self-repairs and unmatched prior authors.
+   If the fixer is unmatched, only the prior author gets a count.
+
+   Luma repairs a file two days after Neri changed it. Each person gets one count.
+
+   | Member | Snapshot field | Count |
+   |--------|----------------|------:|
+   | Neri | `fixed_by_others` | 1 |
+   | Luma | `fixes_others` | 1 |
+
+   Stored file counts alone cannot give the rate per 100 commits. One original commit
+   can have several files repaired, and an intervening touch can change who gets credit.
+   For each author, follow every distinct original commit in the period for a full 14 days,
+   even past the period end. Count an original once if someone else lands a fix-flagged
+   change on any of its files in that time. Divide by the author's total number of distinct
+   commits in the period and multiply by 100. If any commit lacks full follow-up, flag
+   the gap and defer the rate. With no commits the rate is undefined.
+
+3. **Human-review rate / self-merge rate.** GitHub's `latestReviews` shows the review
+   state at collection time. Ascend counts `APPROVED` entries with a reviewer login
+   after filtering out bots (§1.5, Gate 4). A comment alone doesn't count. Of Tavi's two
+   merged PRs, one has zero observed human approvals and the other has one. The snapshot stores
+   `prs_merged = 2` and `prs_merged_without_human_approval = 1`.
+
+   For the observed zero-approval rate, sum both counts for the same author and period,
+   then divide `prs_merged_without_human_approval / prs_merged` (1/2 = 50%). Report the
+   complementary share with observed human approval as a separate governance measure.
+   With no merges, both rates are undefined.
+
+   Review state can change after merge. To verify approval at merge, reconstruct review
+   history through `mergedAt`, including dismissals. To verify a self-merge, compare
+   the PR's author with whoever merged it.
+
+4. **Cross-boundary review reach.** The reviewer's estimated home repo is where they gave
+   the most reviews in the slice. `reviews_cross_repo` counts reviews elsewhere. Vela gives
+   three reviews in one slice, two in `blue` and one in `amber`. That makes `blue` home for
+   this slice, with `reviews_given = 3` and `reviews_cross_repo = 1`.
+
+   Weight reach by both the cross-repo share (1/3 here) and the criticality of the repos
+   reviewed. `review_criticality_sum` adds the repo weights for recorded human reviews
+   of others' PRs, both at home and elsewhere. Divide by `reviews_given` and round to two
+   decimals for `review_avg_criticality`. With no reviews the stored average defaults to 0.0.
+
+5. **Foundation share.** For each repo and path, `files_touched` credits the first author
+   who matches a roster member in the slice. `foundation_files` counts that file once
+   if a later touch in the same slice resolves to a different roster member. Unmatched
+   authors and repeat touches by the same member add nothing.
+
+   Sori touches two files first and Mavi later touches one of them in the same slice.
+   Sori has `files_touched = 2` and `foundation_files = 1`. The ratio (1/2) is a proxy.
+   First observed touch does not prove file creation. Verify creation in file history
+   to measure the share of files a person created that others subsequently built on.
+
+Use `analysis/cohorts.py:DEFAULT_CRITICALITY` as the single source for criticality weighting
+in (2)–(4). Review weights already use this map.
