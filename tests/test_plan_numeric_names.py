@@ -118,6 +118,35 @@ def test_create_pip_by_numeric_member_name(db: sqlite3.Connection) -> None:
     assert tuple(flag) == (21, "pip")
 
 
+@pytest.mark.parametrize("member", ["805", "730"], ids=["duplicate-names", "name-and-handle"])
+def test_ambiguous_numeric_member_does_not_create_pip(
+    db: sqlite3.Connection, member: str,
+) -> None:
+    db.execute("INSERT INTO members (name) VALUES (?)", (member,))
+    db.commit()
+
+    result = _capture_json(["plan", "pip", "create", member, "--criteria", "Review changes"])
+    assert result["error"] == f"member '{member}' not found"
+    assert db.execute("SELECT * FROM goals").fetchall() == []
+    assert db.execute("SELECT * FROM member_flags").fetchall() == []
+
+
+def test_create_pip_prefers_id_over_ambiguous_numeric_matches(db: sqlite3.Connection) -> None:
+    db.executemany(
+        "INSERT INTO members (id, name) VALUES (?, ?)",
+        [(24, "730"), (730, "Sela")],
+    )
+    db.commit()
+
+    pip = _capture_json(["plan", "pip", "create", "730", "--criteria", "Review changes"])
+    assert "error" not in pip
+    assert pip["member_id"] == 730
+    criterion, = db.execute("SELECT member_id, type, title FROM goals")
+    assert tuple(criterion) == (730, "pip_criterion", "Review changes")
+    flag, = db.execute("SELECT member_id, flag FROM member_flags")
+    assert tuple(flag) == (730, "pip")
+
+
 def test_show_pip_by_zero_padded_handle(db: sqlite3.Connection) -> None:
     pip = _capture_json(["plan", "pip", "show", "0730"])
     assert "error" not in pip
