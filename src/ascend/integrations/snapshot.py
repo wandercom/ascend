@@ -210,6 +210,17 @@ def take_snapshot(
             team_receipts: list[bool | None] = []
             # The Linear query serializes the lower bound with a UTC suffix.
             linear_since = since.astimezone(timezone.utc) if since.tzinfo else since
+            # Keep each (issue, time) once across teams, including pages read before a failure.
+            reopens: set[tuple[Any, datetime]] = set()
+            reopen_window = None
+            if until is not None:
+                from ascend.sync_windows import Window
+
+                # As with completions, naive bounds represent UTC.
+                reopen_window = Window(
+                    since=linear_since.replace(tzinfo=timezone.utc),
+                    until=until if until.tzinfo else until.replace(tzinfo=timezone.utc),
+                )
             for team_id in team_ids:
                 try:
                     issues = fetch_member_issues(
@@ -224,11 +235,21 @@ def take_snapshot(
                 all_issues.extend(issues)
                 # Repeated failures (§1.D, heaviest-weighted) — reopened transitions.
                 try:
-                    metrics["reopened"] += count_reopened(
-                        linear_api_key, team_id, member_name, since
-                    )
+                    if reopen_window is None:
+                        metrics["reopened"] += count_reopened(
+                            linear_api_key, team_id, member_name, since
+                        )
+                    elif not reopen_window.empty:
+                        from ascend.integrations.linear_window import _read_reopens
+
+                        if not _read_reopens(
+                            linear_api_key, team_id, member_name, reopen_window.since, reopens,
+                        ):
+                            errors.append(f"linear reopened: history read failed for {team_id}")
                 except Exception as e:
                     errors.append(f"linear reopened: {e}")
+            if reopen_window is not None:
+                metrics["reopened"] = sum(1 for _, at in reopens if reopen_window.contains(at))
             if team_receipts and all(receipt is True for receipt in team_receipts):
                 availability["linear"] = "observed"
             elif any(receipt is False for receipt in team_receipts):
