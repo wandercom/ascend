@@ -108,20 +108,26 @@ def parse_transcript(file_path: Path) -> ParsedTranscript:
 
 
 def detect_date(filename: str, content: str) -> Optional[str]:
-    """Extract a meeting date from filename or content."""
-    fn_match = re.match(r'^(\d{4}-\d{2}-\d{2})', filename)
-    if fn_match:
-        candidate = fn_match.group(1)
+    """Find the first valid date in the filename, then the first 20 content lines."""
+    date = _first_valid_date(filename)
+    if date:
+        return date
+
+    for line in content.splitlines()[:20]:
+        date = _first_valid_date(line)
+        if date:
+            return date
+    return None
+
+
+def _first_valid_date(text: str) -> Optional[str]:
+    match = CONTENT_DATE_PATTERN.search(text)
+    while match:
+        candidate = match.group(1)
         if _validate_date(candidate):
             return candidate
-
-    lines = content.splitlines()[:20]
-    for line in lines:
-        match = CONTENT_DATE_PATTERN.search(line)
-        if match:
-            candidate = match.group(1)
-            if _validate_date(candidate):
-                return candidate
+        # An invalid match can overlap a valid date, as in 2031-13-2031-03-04.
+        match = CONTENT_DATE_PATTERN.search(text, match.start() + 1)
     return None
 
 
