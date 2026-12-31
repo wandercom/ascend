@@ -34,6 +34,10 @@ Metrics dict keys consumed (all optional): commits_count, prs_opened,
 prs_merged, issues_completed, issues_in_progress, reviews_given,
 coauthored_commits, reopened, bug_share, stale_hours, rotting_prs,
 pr_cycle_p85_hours, open_prs, period_days, sentiment_score.
+
+When ``source_availability`` is present, GitHub and Linear inputs count only
+if their source is marked ``observed``. Without that key, the usual numeric
+checks apply.
 """
 
 from __future__ import annotations
@@ -52,29 +56,28 @@ __all__ = [
 # Helpers
 # --------------------------------------------------------------------------- #
 
-# The metric names that, if present, are genuinely *measured* artifacts rather
-# than proxies. Used by the provenance summary.
-_KNOWN_INPUTS = (
-    "commits_count",
-    "prs_opened",
-    "prs_merged",
-    "issues_completed",
-    "issues_in_progress",
-    "reviews_given",
-    "coauthored_commits",
-    "reopened",
-    "bug_share",
-    "stale_hours",
-    "rotting_prs",
-    "pr_cycle_p85_hours",
-    "open_prs",
-    "period_days",
-    "sentiment_score",
-)
+# Snapshot inputs and the source that supplies each one.
+_INPUT_SOURCES = {
+    "commits_count": "github",
+    "prs_opened": "github",
+    "prs_merged": "github",
+    "issues_completed": "linear",
+    "issues_in_progress": "linear",
+    "reviews_given": "github",
+    "coauthored_commits": "github",
+    "reopened": "linear",
+    "bug_share": "linear",
+    "stale_hours": "github",
+    "rotting_prs": "github",
+    "pr_cycle_p85_hours": "github",
+    "open_prs": "github",
+}
+# The provenance summary also covers inputs independent of both sources.
+_KNOWN_INPUTS = (*_INPUT_SOURCES, "period_days", "sentiment_score")
 
 
 def _num(metrics: Mapping[str, Any], key: str) -> Optional[float]:
-    """Return metrics[key] as a float if it is a real, finite number, else None.
+    """Return a finite float for an available metric, else None.
 
     Booleans are rejected (a bool is an int in Python but never a metric here),
     as are NaN/inf and anything non-numeric. Honesty over coercion: a value we
@@ -82,6 +85,11 @@ def _num(metrics: Mapping[str, Any], key: str) -> Optional[float]:
     """
     if key not in metrics:
         return None
+    source = _INPUT_SOURCES.get(key)
+    if source is not None and "source_availability" in metrics:
+        marker = metrics["source_availability"]
+        if not isinstance(marker, Mapping) or marker.get(source) != "observed":
+            return None
     value = metrics[key]
     if isinstance(value, bool) or value is None:
         return None
