@@ -8,6 +8,7 @@ from fractions import Fraction
 from typing import Any, Iterable, Mapping
 
 from .cohorts import cohort_key
+from .eligibility import excluded_role
 from .normalization import cohort_stats, zscore
 
 # The roster importer records coaching states in the same field as "active".
@@ -16,35 +17,23 @@ _DEPARTED_STATUSES = {
     "departed", "inactive", "left", "offboarded", "resigned", "terminated",
 }
 
-_EXCLUDED_ROLES = {
-    "engineering_manager": (
-        r"\b(em|(eng(ineering)?|software development) (manager|mgr)|"
-        r"(manager|mgr) (of )?((software )?engineering|software development))\b"
-    ),
-    "product_manager": (
-        r"\b(pm|product (manager|mgr)|(manager|mgr) (of )?product)\b"
-    ),
-    "qa": r"\b(qa|quality assurance)\b",
-    "intern": r"\b(intern|internship)\b",
-}
-
 
 def _exclusion_reason(profile: Mapping[str, Any]) -> str | None:
     status = (profile.get("status") or "").strip().lower()
     if status in _DEPARTED_STATUSES:
         return "departed"
 
-    # Match whole words in free-text job titles, including "QA" and "PM" but
-    # leaving titles like "Internal Tools Engineer" and "Product Engineer" alone.
     has_role = False
     for field in ("title", "role"):
-        role = re.sub(r"[\W_]+", " ", (profile.get(field) or "").lower()).strip()
-        if not role or role == "unknown":
+        title = profile.get(field) or ""
+        # Only normalize for presence here. Role matching needs the title separators.
+        normalized = re.sub(r"[\W_]+", " ", title.lower()).strip()
+        if not normalized or normalized == "unknown":
             continue
         has_role = True
-        for reason, pattern in _EXCLUDED_ROLES.items():
-            if re.search(pattern, role):
-                return reason
+        reason = excluded_role(title)
+        if reason:
+            return reason
     if not has_role:
         return "missing_title_or_role"
     if not status or status == "unknown":
