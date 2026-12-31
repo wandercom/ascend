@@ -183,7 +183,7 @@ def scan_directory(dir_path: Path) -> list[Path]:
 
     result: list[Path] = []
     for entry in dir_path.iterdir():
-        if not entry.is_file():
+        if entry.is_symlink() or not entry.is_file():
             continue
         if entry.name.startswith("."):
             continue
