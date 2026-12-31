@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -287,19 +287,31 @@ query($teamId: ID!, $first: Int!, $cursor: String) {
 _PRIORITY_NAMES = {0: "None", 1: "Urgent", 2: "High", 3: "Medium", 4: "Low"}
 
 
+def _is_backlog(state: dict[str, Any]) -> bool:
+    """Use the workflow type when available, since display names can change."""
+    raw_type = state.get("type")
+    state_type = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+    if state_type:
+        return state_type in ("backlog", "unstarted")
+    name = state.get("name")
+    return isinstance(name, str) and name.lower() in ("todo", "backlog", "triage")
+
+
 def fetch_stale_priority_issues(
     api_key: str,
     team_ids: list[str],
     stale_hours: int = 48,
+    *,
+    max_backlog_age: timedelta | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch high-priority/urgent active issues that have gone stale.
 
     An issue is stale if updatedAt is older than stale_hours ago.
+    If set, max_backlog_age excludes backlog and unstarted issues older than that.
     """
-    from datetime import timedelta as _td, timezone
-
-    cutoff = datetime.now(timezone.utc) - _td(hours=stale_hours)
-    all_stale: list[dict[str, Any]] = []
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=stale_hours)
+    all_stale: list[tuple[dict[str, Any], bool]] = []
 
     for team_id in team_ids:
         cursor = None
@@ -320,18 +332,22 @@ def fetch_stale_priority_issues(
                         updated.replace("Z", "+00:00")
                     )
                     if updated_dt < cutoff:
-                        hours_stale = (
-                            datetime.now(timezone.utc) - updated_dt
-                        ).total_seconds() / 3600
+                        age = now - updated_dt
+                        state = issue.get("state") or {}
+                        old_backlog = (
+                            max_backlog_age is not None
+                            and age > max_backlog_age
+                            and _is_backlog(state)
+                        )
                         assignee = issue.get("assignee") or {}
-                        all_stale.append({
+                        item = {
                             "identifier": issue.get("identifier", ""),
                             "title": issue.get("title", ""),
                             "priority": issue.get("priority", 0),
                             "priority_name": _PRIORITY_NAMES.get(
                                 issue.get("priority", 0), "Unknown"
                             ),
-                            "state": (issue.get("state") or {}).get("name", ""),
+                            "state": state.get("name", ""),
                             "assignee_name": (
                                 assignee.get("displayName")
                                 or assignee.get("name")
@@ -342,9 +358,10 @@ def fetch_stale_priority_issues(
                                 for n in issue.get("labels", {}).get("nodes", [])
                             ],
                             "updated_at": updated,
-                            "hours_stale": round(hours_stale, 1),
+                            "hours_stale": round(age.total_seconds() / 3600, 1),
                             "url": issue.get("url", ""),
-                        })
+                        }
+                        all_stale.append((item, old_backlog))
                 except (ValueError, TypeError):
                     continue
             page_info = issues_data.get("pageInfo", {})
@@ -356,11 +373,13 @@ def fetch_stale_priority_issues(
     # Deduplicate by identifier (same issue may appear from multiple teams)
     seen: set[str] = set()
     deduped: list[dict[str, Any]] = []
-    for item in all_stale:
+    for item, old_backlog in all_stale:
         ident = item["identifier"]
         if ident not in seen:
             seen.add(ident)
-            deduped.append(item)
+            # The first occurrence still wins even when it is filtered out.
+            if not old_backlog:
+                deduped.append(item)
 
     # Sort by staleness descending
     deduped.sort(key=lambda x: x["hours_stale"], reverse=True)

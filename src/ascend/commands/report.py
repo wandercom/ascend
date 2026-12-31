@@ -743,23 +743,13 @@ def cmd_report_stale(args: argparse.Namespace) -> None:
         return
 
     # Weekend-aware threshold: 72h on Monday, 48h otherwise
-    today = datetime.now().weekday()  # 0=Monday
-    stale_hours = 72 if today == 0 else 48
-
-    all_stale = fetch_stale_priority_issues(api_key, team_ids, stale_hours)
-
-    # Filter: by default, exclude "Todo" tickets older than 14 days
-    # (those are backlog, not actively stalled work)
+    now = datetime.now()
+    stale_hours = 72 if now.weekday() == 0 else 48
     include_all = getattr(args, "all", False)
-    max_stale_todo_hours = 14 * 24  # 14 days
-    if include_all:
-        stale = all_stale
-    else:
-        stale = [
-            s for s in all_stale
-            if s["state"].lower() not in ("todo", "backlog", "triage")
-            or s["hours_stale"] <= max_stale_todo_hours
-        ]
+    stale = fetch_stale_priority_issues(
+        api_key, team_ids, stale_hours,
+        max_backlog_age=None if include_all else timedelta(days=14),
+    )
 
     # Map Linear assignee names to roster members
     rows = conn.execute(
@@ -796,9 +786,10 @@ def cmd_report_stale(args: argparse.Namespace) -> None:
 
     if json_mode:
         render_output(stale, json_mode=True, copy=copy)
-    else:
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-        day_name = datetime.now().strftime("%A")
+
+    if not json_mode or save:
+        now_str = now.strftime("%Y-%m-%d %H:%M")
+        day_name = now.strftime("%A")
         parts = [
             f"# Stale High-Priority Tickets — {now_str}",
             f"**Threshold:** {stale_hours}h ({day_name})",
@@ -842,17 +833,19 @@ def cmd_report_stale(args: argparse.Namespace) -> None:
                 )
         parts.append(f"\nGenerated: {now_str}")
         output_text = "\n".join(parts)
-        render_output(output_text, copy=copy)
+        if not json_mode:
+            render_output(output_text, copy=copy)
 
         if save:
             reports_dir = Path(config.reports_dir)
-            month_dir = reports_dir / datetime.now().strftime("%Y-%m")
+            month_dir = reports_dir / now.strftime("%Y-%m")
             project_dir = month_dir / "project"
             project_dir.mkdir(parents=True, exist_ok=True)
-            filename = datetime.now().strftime("%Y-%m-%d") + "_stale_tickets.md"
+            filename = now.strftime("%Y-%m-%d") + "_stale_tickets.md"
             out_path = project_dir / filename
             out_path.write_text(output_text + "\n")
-            render_output(f"\nSaved to {out_path}")
+            if not json_mode:
+                render_output(f"\nSaved to {out_path}")
 
 
 # ---- Report: Custom ----
