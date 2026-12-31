@@ -430,6 +430,7 @@ def _parse_pr_list(stdout: str) -> list[dict[str, Any]]:
             "review_status": _review_label(review),
             "reviewers": _extract_reviewers(pr),
             "created_at": pr.get("createdAt", ""),
+            "updated_at": pr.get("updatedAt", ""),
             "merged_at": pr.get("mergedAt", ""),
             "merged_by": (pr.get("mergedBy") or {}).get("login", "") if isinstance(pr.get("mergedBy"), dict) else "",
             "human_approvals": _count_human_reviews(pr, "APPROVED"),
@@ -673,10 +674,11 @@ def compute_flow_metrics(
 ) -> dict[str, Any]:
     """Flow & latency metrics (ANALYSIS_STANDARD §1.C) over a member's PRs.
 
-    ``prs`` is shaped ``{"open": [...], "merged": [...]}`` where each PR is a
-    raw dict with camelCase keys (createdAt, updatedAt, mergedAt). Timestamps
-    are ISO8601 strings that may end in 'Z'. PRs with missing/unparseable
-    timestamps are skipped gracefully (never raise).
+    ``prs`` is shaped ``{"open": [...], "merged": [...]}``. Each PR can use
+    raw GitHub keys (createdAt, updatedAt, mergedAt) or the snake_case keys
+    from ``_parse_pr_list``. Raw keys take precedence when both are present.
+    Timestamps are ISO8601 strings that may end in 'Z'. Missing or
+    unparseable timestamps are skipped.
 
     Returns:
         stale_hours: sum over OPEN prs of hours since updatedAt.
@@ -699,7 +701,7 @@ def compute_flow_metrics(
     for pr in open_prs:
         if not isinstance(pr, dict):
             continue
-        updated = _parse_iso(pr.get("updatedAt"))
+        updated = _parse_iso(pr.get("updatedAt", pr.get("updated_at")))
         if updated is None:
             continue
         idle = now - updated
@@ -713,8 +715,8 @@ def compute_flow_metrics(
     for pr in merged_prs:
         if not isinstance(pr, dict):
             continue
-        created = _parse_iso(pr.get("createdAt"))
-        merged = _parse_iso(pr.get("mergedAt"))
+        created = _parse_iso(pr.get("createdAt", pr.get("created_at")))
+        merged = _parse_iso(pr.get("mergedAt", pr.get("merged_at")))
         if created is None or merged is None:
             continue
         delta_hours = (merged - created).total_seconds() / 3600.0
