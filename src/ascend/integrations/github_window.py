@@ -145,13 +145,14 @@ def _take_commit(
     touch_index: dict[tuple[str, str], list[tuple[int, Optional[str], bool]]],
     seen_commit: set[tuple[str, str]], seen_coauthor: set[tuple[str, str]],
 ) -> None:
-    short = record["hash"][:8]
+    commit_id = record["hash"]
+    short = commit_id[:8]
     at = _instant(record.get("ts", 0))
     handle = github._match_handle(
         record["author_name"], record["author_email"], handles, email_to_handle,
     )
-    if handle and (handle, short) not in seen_commit:
-        seen_commit.add((handle, short))
+    if handle and (handle, commit_id) not in seen_commit:
+        seen_commit.add((handle, commit_id))
         read.commits.append({
             "handle": handle, "hash": short, "at": at, "repo": repo,
             "author": record["author_name"], "message": record["message"],
@@ -163,8 +164,8 @@ def _take_commit(
             touch_index[(repo, path)].append((record.get("ts", 0), handle, is_fix))
     for name, email in github._parse_coauthors(record["body"]):
         other = github._match_handle(name, email, handles, email_to_handle)
-        if other and other != handle and (other, short) not in seen_coauthor:
-            seen_coauthor.add((other, short))
+        if other and other != handle and (other, commit_id) not in seen_coauthor:
+            seen_coauthor.add((other, commit_id))
             read.coauthored.append({"handle": other, "at": at})
 
 
