@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 from collections import defaultdict
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -630,50 +631,85 @@ def cmd_report_git(args: argparse.Namespace) -> None:
 
 def cmd_report_dashboard(args: argparse.Namespace) -> None:
     """Org-wide dashboard."""
-    conn = _get_conn()
+    from ascend.analysis.eligibility import exclusion_reason
+    from ascend.snapshot_days import merge_days
+
     json_mode = getattr(args, "json", False)
     copy = getattr(args, "copy", False)
     from_date, to_date = _date_range(args)
 
-    total_members = conn.execute(
-        "SELECT COUNT(*) FROM members WHERE status = 'active'"
-    ).fetchone()[0]
-    total_teams = conn.execute("SELECT COUNT(*) FROM teams").fetchone()[0]
+    with closing(_get_conn()) as conn:
+        # Read the roster and activity from the same snapshot, even during a sync.
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        members = conn.execute(
+            "SELECT id, name, status, title FROM members ORDER BY name, id"
+        ).fetchall()
+        total_teams = conn.execute("SELECT COUNT(*) FROM teams").fetchone()[0]
+        snapshot_rows = conn.execute(
+            """SELECT ps.id, ps.member_id, ps.date, ps.metrics, ps.score
+               FROM performance_snapshots ps
+               JOIN members m ON m.id = ps.member_id
+               WHERE ps.date >= ? AND ps.date <= ?
+               ORDER BY ps.date, ps.id""",
+            (from_date, to_date),
+        ).fetchall()
+        meeting_count = conn.execute(
+            "SELECT COUNT(*) FROM meetings WHERE date >= ? AND date <= ?",
+            (from_date, to_date),
+        ).fetchone()[0]
+        open_items_count = conn.execute(
+            "SELECT COUNT(*) FROM meeting_items WHERE status = 'open'"
+        ).fetchone()[0]
 
-    from ascend.snapshot_days import merge_days
-    snapshot_rows = merge_days(dict(r) for r in conn.execute(
-        """SELECT ps.id, ps.member_id, ps.date, m.name, ps.metrics, ps.score
-           FROM performance_snapshots ps
-           JOIN members m ON m.id = ps.member_id
-           WHERE ps.date >= ? AND ps.date <= ?
-           ORDER BY ps.date, ps.id""",
-        (from_date, to_date),
-    ).fetchall())
+    # Preserve the dashboard's active headcount independently of role exclusions.
+    total_members = sum(m["status"] == "active" for m in members)
+    eligible: dict[int, str] = {}
+    excluded_members = []
+    for m in members:
+        reason = exclusion_reason(m["status"], m["title"])
+        if reason is None:
+            eligible[m["id"]] = m["name"]
+        else:
+            excluded_members.append({"member_id": m["id"], "member": m["name"], "reason": reason})
 
-    member_scores: dict[str, list[float]] = defaultdict(list)
+    member_scores: dict[int, list[float | None]] = defaultdict(list)
     total_commits = 0
     total_prs = 0
     total_issues = 0
-    for row in snapshot_rows:
+    for row in merge_days(dict(r) for r in snapshot_rows):
         metrics = row["metrics"]
-        member_scores[row["name"]].append(row["score"] or 0)
         total_commits += metrics.get("commits_count", 0)
         total_prs += metrics.get("prs_merged", 0)
         total_issues += metrics.get("issues_completed", 0)
+        if row["member_id"] in eligible:
+            member_scores[row["member_id"]].append(row["score"])
 
-    meeting_count = conn.execute(
-        "SELECT COUNT(*) FROM meetings WHERE date >= ? AND date <= ?",
-        (from_date, to_date),
-    ).fetchone()[0]
+    # A day can have metrics but no score. Count the day without inventing a zero.
+    averages = {}
+    for member_id, scores in member_scores.items():
+        measured = [score for score in scores if isinstance(score, (int, float))]
+        if measured:
+            averages[member_id] = sum(measured) / len(measured)
 
-    open_items_count = conn.execute(
-        "SELECT COUNT(*) FROM meeting_items WHERE status = 'open'"
-    ).fetchone()[0]
-
-    member_summaries = []
-    for name, scores in sorted(member_scores.items(), key=lambda x: -sum(x[1]) / max(1, len(x[1]))):
-        avg = round(sum(scores) / len(scores), 1) if scores else 0
-        member_summaries.append({"member": name, "avg_score": avg, "snapshots": len(scores)})
+    eligible_members = [
+        {
+            "member_id": member_id,
+            "member": name,
+            "has_data": member_id in member_scores,
+            "has_score": member_id in averages,
+        }
+        for member_id, name in eligible.items()
+    ]
+    member_summaries: list[dict[str, Any]] = [
+        {
+            "member_id": member_id,
+            "member": eligible[member_id],
+            "avg_score": round(avg, 1),
+            "snapshots": len(member_scores[member_id]),
+        }
+        for member_id, avg in sorted(averages.items(), key=lambda item: -item[1])
+    ]
 
     result = {
         "period": {"from": from_date, "to": to_date},
@@ -684,10 +720,11 @@ def cmd_report_dashboard(args: argparse.Namespace) -> None:
         "total_issues_completed": total_issues,
         "meetings": meeting_count,
         "open_action_items": open_items_count,
+        "eligible_members": eligible_members,
+        "excluded_members": excluded_members,
         "member_rankings": member_summaries,
     }
 
-    conn.close()
     log_operation("report dashboard", args={"from": from_date, "to": to_date})
 
     if json_mode:
@@ -701,12 +738,26 @@ def cmd_report_dashboard(args: argparse.Namespace) -> None:
         parts.append(f"**Total Issues Completed:** {result['total_issues_completed']}")
         parts.append(f"**Meetings:** {result['meetings']}")
         parts.append(f"**Open Action Items:** {result['open_action_items']}")
-        parts.append("")
+        parts.append("\n## Eligible Members")
+        for m in eligible_members:
+            note = ""
+            if not m["has_data"]:
+                note = " — No Data"
+            elif not m["has_score"]:
+                note = " — No Activity Score"
+            parts.append(f"- {m['member']} (ID {m['member_id']}){note}")
+        if not eligible_members:
+            parts.append("None")
+        parts.append("\n## Excluded Members")
+        for m in excluded_members:
+            parts.append(f"- {m['member']} (ID {m['member_id']}) — {m['reason']}")
+        if not excluded_members:
+            parts.append("None")
         if member_summaries:
-            parts.append("## Member Rankings")
-            headers = ["Member", "Avg Activity", "Snapshots"]
+            parts.append("\n## Member Rankings")
+            headers = ["ID", "Member", "Avg Activity", "Snapshots"]
             rows = [
-                [m["member"], str(m["avg_score"]), str(m["snapshots"])]
+                [str(m["member_id"]), m["member"], str(m["avg_score"]), str(m["snapshots"])]
                 for m in member_summaries
             ]
             parts.append(format_table(headers, rows))
