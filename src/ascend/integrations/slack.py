@@ -92,7 +92,9 @@ def _next_cursor(result: dict[str, Any], seen_cursors: set[str]) -> str | None:
     cursor = metadata.get("next_cursor") or ""
     if not isinstance(cursor, str):
         raise _PaginationError("invalid next cursor")
-    if not cursor or cursor.isspace():
+    if cursor.isspace():
+        raise _PaginationError("whitespace-only next cursor")
+    if not cursor:
         if result.get("has_more"):
             raise _PaginationError("has_more with a missing or blank next cursor")
         return None

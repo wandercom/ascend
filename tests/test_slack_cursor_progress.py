@@ -101,6 +101,27 @@ def test_history_stops_before_following_whitespace_cursor(run: SyncRun) -> None:
     assert_failed(run, result)
 
 
+@pytest.mark.parametrize("flags", [{}, {"has_more": False}], ids=["absent", "false"])
+def test_history_rejects_whitespace_cursor_without_more(run: SyncRun, flags: dict) -> None:
+    page = {
+        "ok": True, "messages": [MESSAGE], **flags,
+        "response_metadata": {"next_cursor": "  \t "},
+    }
+    result, calls = read(run, [POND, page, LAST_PAGE])
+    assert calls == [(LOOKUP, None), (HISTORY, None)]
+    assert_failed(run, result)
+    assert result["channels"][0]["message_count"] == 1
+
+
+def test_history_follows_padded_cursor_until_empty_cursor(run: SyncRun) -> None:
+    page = history_page(" amber ") | {"has_more": False}
+    result, calls = read(run, [POND, page, LAST_PAGE])
+    assert calls == [(LOOKUP, None), (HISTORY, None), (HISTORY, " amber ")]
+    assert result["channels"][0]["message_count"] == 2
+    source(result["source"], "complete", START, END, END, True)
+    assert get_watermark(run.conn, "slack") == END
+
+
 def test_history_stops_at_repeated_cursor(run: SyncRun) -> None:
     pages = [history_page("amber", 50), history_page("amber", 40)]
     result, calls = read(run, [POND, *pages, LAST_PAGE])
@@ -116,6 +137,13 @@ def test_history_cursor_cycle_keeps_watermark(run: SyncRun) -> None:
     pages = [history_page("amber", 50), history_page("violet", 45), history_page("amber", 40)]
     result, calls = read(run, [POND, *pages, LAST_PAGE])
     assert calls == [(LOOKUP, None), (HISTORY, None), (HISTORY, "amber"), (HISTORY, "violet")]
+    assert_failed(run, result)
+
+
+def test_lookup_reports_whitespace_cursor_before_match(run: SyncRun) -> None:
+    first = lookup_page("marsh", "C3", "  \t ")
+    result, calls = read(run, [first, POND, LAST_PAGE])
+    assert calls == [(LOOKUP, None)]
     assert_failed(run, result)
 
 
