@@ -26,7 +26,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime
 from typing import Any, Optional
+
+from ascend.worktime import parse_instant
 
 __all__ = [
     "ensure_tables",
@@ -331,43 +334,57 @@ def list_violations(conn: sqlite3.Connection) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _audit_instant(text: Optional[str]) -> Optional[datetime]:
+    """Parse a flag time or cutoff as UTC, including a lowercase ``z`` suffix."""
+    if isinstance(text, str) and text.rstrip().endswith("z"):
+        text = text.rstrip()[:-1] + "Z"
+    try:
+        return parse_instant(text)
+    except OverflowError:  # Applying the offset can exceed datetime's range.
+        return None
+
+
 def misfire_audit(
     conn: sqlite3.Connection, *, since: Optional[str] = None
 ) -> dict:
     """Compute the §9 misfire audit over investigated flags.
 
-    For each dimension, count the investigated flags whose verdict was
-    ``'misfire'`` against the total investigated, derive the ``misfire_rate``,
-    and recommend ``'demote_to_investigation_only'`` when the rate exceeds the
-    ~30% threshold (§9). A dimension that cannot get below the threshold does
-    not belong in the weighting.
+    Count each flag once using the verdict with the highest investigation id.
+    Recommend ``'demote_to_investigation_only'`` when a dimension's
+    ``misfire_rate`` exceeds the 30% threshold (§9).
 
     ``since`` optionally restricts the audit to flags created on/after the given
-    ISO timestamp (``flags.created_at >= since``).
+    ISO timestamp. Dates start at midnight UTC and offset-free times are UTC.
 
     Returns a dict with ``threshold``, per-``dimensions`` breakdown, and an
     ``overall`` summary.
     """
-    params: list[Any] = []
-    where = "WHERE i.verdict IS NOT NULL"
-    if since is not None:
-        where += " AND f.created_at >= ?"
-        params.append(since)
-
+    cutoff = _audit_instant(since)
+    # Preserve the previous text filter for non-ISO inputs such as a year prefix.
     rows = conn.execute(
-        f"""
-        SELECT f.dimension AS dimension, i.verdict AS verdict
+        """
+        SELECT f.dimension AS dimension, i.verdict AS verdict,
+               f.created_at AS created_at
         FROM investigations i
         JOIN flags f ON f.id = i.flag_id
-        {where}
+        WHERE i.id IN (
+            SELECT MAX(id) FROM investigations
+            WHERE verdict IS NOT NULL
+            GROUP BY flag_id
+        )
+          AND (:raw_since IS NULL OR f.created_at >= :raw_since)
         """,
-        params,
-    ).fetchall()
+        {"raw_since": since if cutoff is None else None},
+    )
 
     per_dim: dict[str, dict[str, int]] = {}
     total_investigated = 0
     total_misfires = 0
     for r in rows:
+        if cutoff is not None:
+            created_at = _audit_instant(r["created_at"])
+            if created_at is None or created_at < cutoff:
+                continue
         dim = r["dimension"]
         verdict = r["verdict"]
         bucket = per_dim.setdefault(dim, {"investigated": 0, "misfires": 0})
