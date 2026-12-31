@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 
 ASCEND_HOME = Path.home() / ".ascend"
@@ -70,6 +70,16 @@ class AscendConfig(BaseModel):
     )
     # How many repositories are fetched, and have their history read, at once.
     git_workers: int = Field(default=_DEFAULTS["git_workers"], ge=1, strict=True)
+
+    @field_validator("linear_team_id")
+    @classmethod
+    def _strip_linear_team_id(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("linear_team_ids", "slack_channels")
+    @classmethod
+    def _clean_sync_targets(cls, values: list[str]) -> list[str]:
+        return [target for target in map(str.strip, values) if target]
 
 
 def _stored(path: Path) -> dict:
@@ -140,9 +150,10 @@ def set_config_value(key: str, value: str, config_path: Optional[Path] = None) -
 
     # Coerce types
     current = AscendConfig.model_fields[key].default
+    coerced: str | int | list[str] = value
     if isinstance(current, int):
         try:
-            value = int(value)
+            coerced = int(value)
         except ValueError as exc:
             if key == "default_lookback_hours":
                 raise ValueError(f"config key {key} must be a whole number, got {value!r}") from exc
@@ -150,9 +161,9 @@ def set_config_value(key: str, value: str, config_path: Optional[Path] = None) -
                 raise
             # Left as text: the check below reports it in one line.
     elif isinstance(current, list):
-        value = [v.strip() for v in value.split(",")]
+        coerced = value.split(",")
 
     path = config_path or CONFIG_PATH
-    cfg = _checked({**_stored(path), key: value}, path)
+    cfg = _checked({**_stored(path), key: coerced}, path)
     save_config(cfg, path)
     return cfg
