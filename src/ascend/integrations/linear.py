@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -404,11 +404,16 @@ def fetch_stale_priority_issues(
 
 
 def _assignee_matches(issue: dict[str, Any], name_lower: str) -> bool:
-    """Check if issue assignee matches a member name (case-insensitive)."""
-    assignee = issue.get("assignee") or {}
-    display = (assignee.get("displayName") or "").lower()
-    name = (assignee.get("name") or "").lower()
-    return name_lower in (display, name) or name_lower in display or name_lower in name
+    """Match a whole, nonempty name or display name, ignoring case and outer whitespace."""
+    member = name_lower.strip().casefold()
+    assignee = issue.get("assignee")
+    if not member or not isinstance(assignee, Mapping):
+        return False
+    for field in ("name", "displayName"):
+        value = assignee.get(field)
+        if isinstance(value, str) and value.strip().casefold() == member:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -417,11 +422,14 @@ def _assignee_matches(issue: dict[str, Any], name_lower: str) -> bool:
 
 # Issue history with from/to state types, used to detect reopen transitions.
 _ISSUE_HISTORY_QUERY = """
-query($teamId: ID!, $first: Int!, $cursor: String) {
+query($teamId: ID!, $assignee: String!, $first: Int!, $cursor: String) {
   issues(
     filter: {
       team: { id: { eq: $teamId } }
-      assignee: { name: { containsIgnoreCase: $assignee } }
+      or: [
+        { assignee: { name: { containsIgnoreCase: $assignee } } }
+        { assignee: { displayName: { containsIgnoreCase: $assignee } } }
+      ]
     }
     first: $first
     after: $cursor
@@ -501,6 +509,9 @@ def count_reopened(
     Reopened/recurring issues are the heaviest quality signal (§1.D). On any API
     error this returns 0 and never raises.
     """
+    member_name = member_name.strip()
+    if not member_name:
+        return 0
     member_lower = member_name.lower()
     count = 0
     cursor = None
