@@ -24,6 +24,11 @@ def cohort_stats(values: list[float]) -> dict:
         return {"n": 0, "mean": 0.0, "median": 0.0, "sd": 0.0}
 
     floats = [float(v) for v in values]
+    # Summing identical readings can round the mean away from the common value.
+    first = floats[0]
+    if math.isfinite(first) and all(v == first for v in floats):
+        return {"n": n, "mean": first, "median": first, "sd": 0.0}
+
     mean = sum(floats) / n
 
     ordered = sorted(floats)
