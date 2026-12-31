@@ -27,10 +27,15 @@ def cmd_team_list(args: argparse.Namespace) -> None:
     """List all teams."""
     conn = _get_conn()
     rows = conn.execute(
-        """SELECT t.*, m.name as lead_name,
-                  (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) as member_count
+        """SELECT t.*, m.name as lead_name, COUNT(tm.member_id) as member_count
            FROM teams t
            LEFT JOIN members m ON m.id = t.lead_id
+           LEFT JOIN (
+               SELECT team_id, member_id FROM team_members
+               UNION
+               SELECT team_id, id FROM members WHERE team_id IS NOT NULL
+           ) tm ON tm.team_id = t.id
+           GROUP BY t.id
            ORDER BY t.name"""
     ).fetchall()
 
@@ -182,12 +187,12 @@ def cmd_team_show(args: argparse.Namespace) -> None:
 
     # Get members
     members = conn.execute(
-        """SELECT m.id, m.name, m.github, m.title, m.status, tm.role
-           FROM team_members tm
-           JOIN members m ON m.id = tm.member_id
-           WHERE tm.team_id = ?
+        """SELECT m.id, m.name, m.github, m.title, m.status, COALESCE(tm.role, 'member') as role
+           FROM members m
+           LEFT JOIN team_members tm ON tm.member_id = m.id AND tm.team_id = ?
+           WHERE m.team_id = ? OR tm.member_id IS NOT NULL
            ORDER BY m.name""",
-        (team_row["id"],),
+        (team_row["id"], team_row["id"]),
     ).fetchall()
 
     # Get sub-teams
