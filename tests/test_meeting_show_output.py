@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -64,10 +65,15 @@ def test_show_copies_entire_text(clipboard: list[str]) -> None:
     assert TRANSCRIPT_42 in output
 
 
+@pytest.mark.parametrize("restricted_path", [False, True], ids=["default-path", "no-head"])
 @pytest.mark.parametrize("options", [(), ("--json",)], ids=["text", "json"])
 def test_show_copies_full_output_when_head_exits(
     meeting_db: Path, clipboard: list[str], options: tuple[str, ...],
+    restricted_path: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if restricted_path:
+        monkeypatch.setenv("PATH", str(tmp_path))
+
     transcript = "Review the map".rjust(MAX_RAW_TEXT, "山")
     with closing(get_connection(meeting_db)) as conn, conn:
         conn.execute("UPDATE meetings SET raw_text = ? WHERE id = 43", (transcript,))
@@ -79,8 +85,11 @@ def test_show_copies_full_output_when_head_exits(
         assert expected.endswith(transcript)
     assert clipboard == []
 
+    # Read one line and exit like head -n1, without relying on a system utility.
+    read_first_line = "import sys\nsys.stdout.buffer.write(sys.stdin.buffer.readline())"
     with subprocess.Popen(
-        ["head", "-n1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
+        [sys.executable, "-B", "-I", "-S", "-c", read_first_line],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
     ) as head:
         assert head.stdin is not None
         with redirect_stdout(head.stdin):
