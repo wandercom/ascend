@@ -28,10 +28,9 @@ import json
 import re
 import sqlite3
 from calendar import timegm
+from datetime import datetime, timedelta
 from decimal import Decimal, localcontext
 from typing import Any, Optional
-
-from ascend.worktime import parse_instant
 
 __all__ = [
     "ensure_tables",
@@ -357,7 +356,7 @@ def _fraction_unit_seconds(part: str) -> int:
     return {2: 3600, 4: 60, 6: 1}[len(digits)]
 
 
-def _audit_instant(text: Optional[str]) -> Optional[Decimal]:
+def _audit_instant(text: Optional[str], *, is_cutoff: bool = False) -> Optional[Decimal]:
     """Return exact UTC seconds for a flag time or cutoff."""
     if not isinstance(text, str):
         return None
@@ -367,25 +366,33 @@ def _audit_instant(text: Optional[str]) -> Optional[Decimal]:
 
     # Leave fractions out of datetime, which truncates them to microseconds.
     day, clock, fraction, offset, offset_fraction = match.groups("")
-    if offset_fraction and _fraction_unit_seconds(offset) != 1:
-        return None  # Fractional offsets require explicit seconds.
-    try:
-        instant = parse_instant(day + clock + offset)
-    except OverflowError:  # Applying the offset can exceed datetime's range.
-        return None
-    if instant is None:
+    # Only cutoffs fall back to SQLite. Keep treating stored offset fractions
+    # as seconds even when the seconds field is omitted.
+    if is_cutoff and offset_fraction and _fraction_unit_seconds(offset) != 1:
         return None
 
-    seconds = Decimal(timegm(instant.utctimetuple()))
-    if not fraction and not offset_fraction:
-        return seconds
-    # Unix seconds need at most 12 whole digits for a four-digit year.
-    with localcontext(prec=12 + max(len(fraction), len(offset_fraction))):
-        if fraction:
-            seconds += Decimal("0." + fraction) * _fraction_unit_seconds(clock)
-        if offset_fraction:
-            seconds -= Decimal(offset[0] + "0." + offset_fraction)
-        return seconds
+    try:
+        wall_time = datetime.fromisoformat(day + clock + offset)
+        if not fraction and not offset_fraction:
+            return Decimal(timegm(wall_time.utctimetuple()))
+
+        # Unix seconds need at most 12 whole digits for a four-digit year.
+        with localcontext(prec=12 + max(len(fraction), len(offset_fraction))):
+            unit = _fraction_unit_seconds(clock)
+            extra = Decimal("0." + fraction) * unit if fraction else Decimal(0)
+            if offset_fraction:
+                extra -= Decimal(offset[0] + "0." + offset_fraction)
+
+            # Fractional hours and minutes can contribute whole seconds. Carry
+            # them before converting to UTC so a valid instant near year 1
+            # doesn't underflow. Keep subsecond precision outside datetime.
+            if unit > 1 and extra >= 1:
+                whole = int(extra)
+                wall_time += timedelta(seconds=whole)
+                extra -= whole
+            return Decimal(timegm(wall_time.utctimetuple())) + extra
+    except (ValueError, OverflowError):  # Invalid time or UTC outside datetime's range.
+        return None
 
 
 def misfire_audit(
@@ -399,12 +406,14 @@ def misfire_audit(
 
     ``since`` optionally restricts the audit to flags created on/after the given
     ISO timestamp. Dates start at midnight UTC and offset-free times are UTC.
+    Clock fractions apply to the last unit written. A fractional offset in
+    a cutoff requires explicit seconds.
     Non-ISO cutoffs such as a year prefix retain SQLite's text comparison.
 
     Returns a dict with ``threshold``, per-``dimensions`` breakdown, and an
     ``overall`` summary.
     """
-    cutoff = _audit_instant(since)
+    cutoff = _audit_instant(since, is_cutoff=True)
     rows = conn.execute(
         """
         SELECT f.dimension AS dimension, i.verdict AS verdict,
