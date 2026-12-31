@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 from contextlib import asynccontextmanager, closing
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 from textual.widgets import ContentSwitcher, Static, Tab, TabbedContent
@@ -15,6 +16,7 @@ from ascend.db import init_db
 from ascend.integrations.window_snapshot import blank_metrics
 from ascend.snapshot_days import score_of
 from ascend.tui.app import AscendApp
+from ascend.tui.screens.reports import ReportsPanel
 
 SNAPSHOT_DAYS = r"snapshots?|snapshot days"
 AVG_ACTIVITY = r"(?:avg|average) activity(?: index)?"
@@ -48,7 +50,8 @@ def report_db(workspace):
 
 def _snapshot(conn, member_id, day="2026-08-04", *, hours=(6, 18), linear="observed", **counts):
     metrics = blank_metrics({"github": "observed", "linear": linear})
-    metrics.update(prs_opened=0, issues_in_progress=0, **counts)
+    metrics.update(prs_opened=0, issues_in_progress=0)
+    metrics.update(counts)
     start, end = (f"{day}T{hour:02}:00:00+00:00" for hour in hours)
     conn.execute(
         """INSERT INTO performance_snapshots
@@ -205,3 +208,87 @@ async def test_performance_prompts_to_initialize_missing_workspace(workspace):
     async with performance_screen() as (_, rendered):
         assert "ascend init" in rendered()
         assert not workspace.exists()
+
+
+@pytest.mark.asyncio
+async def test_performance_short_range_cannot_measure_four_week_change(report_db):
+    # Three commits on each of the last 56 completed days. Only 28 recent
+    # days and two prior days fit in Reports, producing a spurious +78.
+    for age in range(1, 57):
+        day = date(2026, 8, 5) - timedelta(days=age)
+        _snapshot(report_db, 1, day.isoformat(), commits_count=3)
+
+    async with performance_screen() as (pilot, rendered):
+        fern = _section(rendered(), "fern")
+        _assert_metric(fern, SNAPSHOT_DAYS, 30)
+        _assert_metric(fern, "commits", 90)
+        _assert_metric(fern, AVG_ACTIVITY, 3)
+        _assert_metric(fern, r"velocity \(weekly\)", 21)
+        _assert_metric(fern, r"momentum \(4w delta\)", "unknown")
+
+        # The same data spans two complete four-week windows through yesterday.
+        panel = pilot.app.query_one(ReportsPanel)
+        panel._build_performance_report(report_db, "2026-06-10", "2026-08-04")
+        await pilot.pause()
+        fern = _section(rendered(), "fern")
+        _assert_metric(fern, SNAPSHOT_DAYS, 56)
+        _assert_metric(fern, r"momentum \(4w delta\)", 0)
+
+
+@pytest.mark.asyncio
+async def test_performance_waits_for_selection_with_large_roster(report_db):
+    with report_db:
+        report_db.executemany(
+            "INSERT INTO members (name) VALUES (?)",
+            [(f"sprout {i}",) for i in range(63)],
+        )
+
+    app = AscendApp()
+    with patch.object(ReportsPanel, "_build_performance_report", autospec=True) as build:
+        async with app.run_test(size=(120, 50)) as pilot:
+            build.assert_not_called()
+            await pilot.press("4", "r")
+            tabs = app.query_one("#report-tabs", TabbedContent)
+            assert tabs.active == "tab-dashboard"
+            pane = tabs.active_pane
+            assert pane is not None
+            assert any("Active Members: 65" in str(block.render()) for block in pane.query(Static))
+            build.assert_not_called()
+            assert await pilot.click(tabs.get_tab("tab-performance"))
+            await pilot.pause()
+            build.assert_called_once()
+            assert await pilot.click(tabs.get_tab("tab-team"))
+            await pilot.press("r")
+            build.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_performance_labels_peak_open_prs_separately_from_merges(report_db):
+    _snapshot(report_db, 1, hours=(6, 12), prs_opened=8, prs_merged=1)
+    _snapshot(report_db, 1, hours=(12, 18), prs_opened=5)
+    _snapshot(report_db, 1, "2026-08-05", prs_opened=2, prs_merged=3)
+    _snapshot(report_db, 2, prs_opened=0)
+
+    async with performance_screen() as (_, rendered):
+        report = rendered()
+        fern = _section(report, "fern")
+        _assert_metric(fern, "prs merged", 4)
+        _assert_metric(fern, "peak open prs", 5)
+        _assert_metric(_section(report, "moss"), "peak open prs", 0)
+        assert "prs opened" not in report
+
+
+@pytest.mark.asyncio
+async def test_performance_attributes_same_name_members_by_id(report_db):
+    with report_db:
+        report_db.execute("UPDATE members SET name = 'fern', github = NULL WHERE id = 2")
+    _snapshot(report_db, 1, commits_count=2)
+    _snapshot(report_db, 2, commits_count=7)
+
+    async with performance_screen() as (_, rendered):
+        report = rendered()
+        assert "fern (id: 1)" in report
+        assert "fern (id: 2)" in report
+        first, second = report.split("fern (id: 2)")
+        _assert_metric(first, "commits", 2)
+        _assert_metric(second, "commits", 7)

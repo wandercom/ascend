@@ -46,7 +46,11 @@ class ReportsPanel(Vertical):
     def on_mount(self) -> None:
         self.refresh_data()
 
-    def refresh_data(self) -> None:
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if event.pane.id == "tab-performance":
+            self.refresh_data(performance_only=True)
+
+    def refresh_data(self, *, performance_only: bool = False) -> None:
         from ascend.config import DB_PATH
         from ascend.db import get_connection
 
@@ -62,11 +66,13 @@ class ReportsPanel(Vertical):
             to_date = days_ago(0)
             from_date = days_ago(30)
 
-            self._build_dashboard_report(conn, from_date, to_date)
-            self._build_team_report(conn, from_date, to_date)
-            self._build_git_report(conn, from_date, to_date)
-            self._build_progress_report(conn, from_date, to_date)
-            self._build_performance_report(conn, from_date, to_date)
+            if not performance_only:
+                self._build_dashboard_report(conn, from_date, to_date)
+                self._build_team_report(conn, from_date, to_date)
+                self._build_git_report(conn, from_date, to_date)
+                self._build_progress_report(conn, from_date, to_date)
+            if self.query_one("#report-tabs", TabbedContent).active == "tab-performance":
+                self._build_performance_report(conn, from_date, to_date)
         finally:
             conn.close()
 
@@ -214,6 +220,7 @@ class ReportsPanel(Vertical):
     def _build_performance_report(self, conn, from_date: str, to_date: str) -> None:
         from ascend.commands.report import _get_flags, _measured, _performance_activity
         from ascend.snapshot_days import member_days
+        from ascend.worktime import days_ago
 
         report = self.query_one("#report-performance", Markdown)
         members = conn.execute(
@@ -223,20 +230,23 @@ class ReportsPanel(Vertical):
             report.update("*No active members*")
             return
 
+        # Both four-week windows must fit, from 56 days ago through yesterday.
+        covers_momentum = from_date <= days_ago(56) and to_date >= days_ago(1)
         parts = [f"# Performance Report — {from_date} to {to_date}\n"]
         for member in members:
             snapshots = member_days(conn, member["id"], from_date, to_date)
             activity = _performance_activity(snapshots, _get_flags(conn, member["id"]))
             metrics = activity["metrics"]
+            momentum = activity["momentum"] if covers_momentum else None
 
             # Keep free-form roster names on one line and literal in Markdown.
-            name = " ".join(member["name"].splitlines()).strip() or f"Member {member['id']}"
+            name = " ".join(member["name"].splitlines()).strip() or "Member"
             name = re.sub(r"([\\`*_\[\]~#<&])", r"\\\1", name)
-            parts.append(f"## {name}\n")
+            parts.append(f"## {name} (ID: {member['id']})\n")
             parts.append(f"**Status:** {activity['status']}\n")
             parts.append(f"- Snapshot days: {len(snapshots)}")
             parts.append(f"- Commits: {_measured(metrics['commits_count'])}")
-            parts.append(f"- PRs opened: {_measured(metrics['prs_opened'])}")
+            parts.append(f"- Peak open PRs: {_measured(metrics['prs_opened'])}")
             parts.append(f"- PRs merged: {_measured(metrics['prs_merged'])}")
             parts.append(f"- Reviews given: {_measured(metrics['reviews_given'])}")
             parts.append(f"- Co-authored commits: {_measured(metrics['coauthored_commits'])}")
@@ -244,7 +254,7 @@ class ReportsPanel(Vertical):
             parts.append(f"- Issues in progress: {_measured(metrics['issues_in_progress'])}")
             parts.append(f"- Avg activity index: {_measured(activity['avg_score'])}")
             parts.append(f"- Velocity (weekly): {_measured(activity['velocity'])}")
-            parts.append(f"- Momentum (4w delta): {_measured(activity['momentum'])}")
+            parts.append(f"- Momentum (4w delta): {_measured(momentum)}")
 
             parts.append("\n### Source coverage\n")
             for source, label in (("github", "GitHub"), ("linear", "Linear")):
