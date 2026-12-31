@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -193,9 +194,8 @@ def fetch_member_issues(
 ) -> list[dict[str, Any]]:
     """Fetch issues assigned to a specific member."""
     all_issues = fetch_recent_issues(api_key, team_id, since)
-    member_lower = member_name.lower()
     return IssueBatch(
-        [i for i in all_issues if _assignee_matches(i, member_lower)],
+        [i for i in all_issues if _assignee_matches(i, member_name)],
         coverage_complete=getattr(all_issues, "coverage_complete", False) is True,
     )
 
@@ -403,12 +403,20 @@ def fetch_stale_priority_issues(
     return deduped
 
 
-def _assignee_matches(issue: dict[str, Any], name_lower: str) -> bool:
-    """Check if issue assignee matches a member name (case-insensitive)."""
-    assignee = issue.get("assignee") or {}
-    display = (assignee.get("displayName") or "").lower()
-    name = (assignee.get("name") or "").lower()
-    return name_lower in (display, name) or name_lower in display or name_lower in name
+def _assignee_matches(issue: dict[str, Any], member_name: str) -> bool:
+    """Require a nonblank, whole-name match on either assignee field.
+
+    History queries use containsIgnoreCase to allow surrounding whitespace.
+    """
+    member = member_name.strip().casefold()
+    assignee = issue.get("assignee")
+    if not member or not isinstance(assignee, Mapping):
+        return False
+    for field in ("name", "displayName"):
+        value = assignee.get(field)
+        if isinstance(value, str) and value.strip().casefold() == member:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -417,11 +425,14 @@ def _assignee_matches(issue: dict[str, Any], name_lower: str) -> bool:
 
 # Issue history with from/to state types, used to detect reopen transitions.
 _ISSUE_HISTORY_QUERY = """
-query($teamId: ID!, $first: Int!, $cursor: String) {
+query($teamId: ID!, $assignee: String!, $first: Int!, $cursor: String) {
   issues(
     filter: {
       team: { id: { eq: $teamId } }
-      assignee: { name: { containsIgnoreCase: $assignee } }
+      or: [
+        { assignee: { name: { containsIgnoreCase: $assignee } } }
+        { assignee: { displayName: { containsIgnoreCase: $assignee } } }
+      ]
     }
     first: $first
     after: $cursor
@@ -501,7 +512,7 @@ def count_reopened(
     Reopened/recurring issues are the heaviest quality signal (§1.D). On any API
     error this returns 0 and never raises.
     """
-    member_lower = member_name.lower()
+    member_name = member_name.strip()
     count = 0
     cursor = None
 
@@ -518,7 +529,7 @@ def count_reopened(
             break
         issues_data = result.get("issues", {}) or {}
         for issue in issues_data.get("nodes", []) or []:
-            if not _assignee_matches(issue, member_lower):
+            if not _assignee_matches(issue, member_name):
                 continue
             history = (issue.get("history") or {}).get("nodes", []) or []
             if _is_reopen(history, since):

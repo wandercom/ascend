@@ -34,7 +34,10 @@ query($teamId: ID!, $assignee: String!, $after: DateTimeOrDuration!, $first: Int
   issues(
     filter: {
       team: { id: { eq: $teamId } }
-      assignee: { name: { containsIgnoreCase: $assignee } }
+      or: [
+        { assignee: { name: { containsIgnoreCase: $assignee } } }
+        { assignee: { displayName: { containsIgnoreCase: $assignee } } }
+      ]
       updatedAt: { gte: $after }
     }
     first: $first
@@ -193,8 +196,7 @@ def _is_bug(issue: dict[str, Any]) -> bool:
 
 def member_issues(read: LinearRead, member_name: str) -> list[dict[str, Any]]:
     """The issues read that are assigned to ``member_name``."""
-    lowered = member_name.lower()
-    return [i for i in read.issues if linear._assignee_matches(i, lowered)]
+    return [i for i in read.issues if linear._assignee_matches(i, member_name)]
 
 
 def slice_metrics(read: LinearRead, member_name: str, window: Window) -> dict[str, Any]:
