@@ -107,6 +107,7 @@ def _read_snapshot_reopens(
     query = linear_window._HISTORY_QUERY.replace(
         "history {", "history(first: $first) { pageInfo { hasNextPage endCursor }", 1,
     )
+    member_name = member_name.strip()
     after = window.since.strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
     def issues(cursor: Optional[str] = None) -> Any:
@@ -119,9 +120,8 @@ def _read_snapshot_reopens(
         return data.get("issues") if isinstance(data, dict) else None
 
     complete = True
-    member_lower = member_name.lower()
     for issue in _history_nodes(issues(), issues, team_id):
-        if not isinstance(issue, dict) or not linear._assignee_matches(issue, member_lower):
+        if not isinstance(issue, dict) or not linear._assignee_matches(issue, member_name):
             continue
         # As for completed work, IDs and legacy identifiers are separate namespaces.
         issue_id = _key(issue.get("id"))
