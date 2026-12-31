@@ -52,6 +52,7 @@ def cmd_init(args: argparse.Namespace) -> None:
 
 def cmd_doctor(args: argparse.Namespace) -> None:
     """Diagnose config, integrations, and DB health."""
+    json_mode = getattr(args, "json", False)
     checks = []
 
     # Config
@@ -66,10 +67,24 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         for table, count in db_info.get("tables", {}).items():
             checks.append((f"  {table}", str(count), "rows"))
 
-    # API key
+    # API keys
     cfg = load_config() if config_ok else AscendConfig()
-    api_key = os.environ.get(cfg.anthropic_api_key_env, "")
-    checks.append(("Anthropic API key", "set" if api_key else "not set", cfg.anthropic_api_key_env))
+    optional_sync_credentials = {
+        "Linear API key": cfg.linear_api_key_env,
+        "Slack bot token": cfg.slack_bot_token_env,
+    }
+    for name, env_var in (
+        ("Anthropic API key", cfg.anthropic_api_key_env),
+        *optional_sync_credentials.items(),
+    ):
+        try:
+            is_set = bool(os.environ.get(env_var, ""))
+        except UnicodeEncodeError:
+            # A YAML escape can produce a name the OS cannot encode.
+            is_set = False
+            if not json_mode:
+                env_var = ascii(env_var)
+        checks.append((name, "set" if is_set else "not set", env_var))
 
     # Time zone that snapshot days are cut in. A bad value must not stop doctor.
     from ascend.worktime import TimeError, workspace_zone
@@ -92,7 +107,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
 
     log_operation("doctor")
 
-    if getattr(args, "json", False):
+    if json_mode:
         render_output({
             "checks": [{"name": c[0], "status": c[1], "detail": c[2]} for c in checks],
             "watermarks": watermarks,
@@ -105,7 +120,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
                 icon = "+"
             elif status == "missing" or status == "not set":
                 icon = "-"
-                all_ok = False
+                if name not in optional_sync_credentials:
+                    all_ok = False
             else:
                 icon = "!"
                 all_ok = False
