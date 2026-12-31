@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import shutil
 import sqlite3
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional
 
 from ascend.audit import log_operation
@@ -29,33 +31,38 @@ def _get_conn() -> sqlite3.Connection:
 
 def _resolve_member_arg(member: str, conn: sqlite3.Connection) -> Optional[int]:
     """Resolve a --member argument to a member_id."""
-    if member.isdigit():
-        return int(member)
-    row = conn.execute(
-        "SELECT id FROM members WHERE LOWER(name) = LOWER(?) OR github = ?",
-        (member, member),
-    ).fetchone()
+    if member.isdecimal():
+        member_id = "".join(str(int(digit)) for digit in member)
+        row = conn.execute("SELECT id FROM members WHERE id = ?", (member_id,)).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT id FROM members WHERE LOWER(name) = LOWER(?) OR github = ?",
+            (member, member),
+        ).fetchone()
     return row["id"] if row else None
 
 
 def cmd_meeting_ingest(args: argparse.Namespace) -> None:
     """Ingest transcript file(s)."""
     path = Path(args.file)
-    if not path.exists():
-        render_output(f"Error: path '{path}' not found")
-        return
-
+    json_mode = getattr(args, "json", False)
     if path.is_file():
         files = [path]
     elif path.is_dir():
         files = scan_directory(path)
     else:
-        render_output(f"Error: '{path}' is not a file or directory")
+        if path.exists():
+            message = f"Error: '{path}' is not a file or directory"
+        else:
+            message = f"Error: path '{path}' not found"
+        if json_mode:
+            render_output({"error": message}, json_mode=True)
+        else:
+            render_output(message)
         return
 
     dry_run = getattr(args, "dry_run", False)
     no_llm = getattr(args, "no_llm", False)
-    json_mode = getattr(args, "json", False)
     explicit_member = getattr(args, "member", None)
 
     if dry_run:
@@ -93,6 +100,9 @@ def cmd_meeting_ingest(args: argparse.Namespace) -> None:
         elif parsed.turns:
             speakers = list(dict.fromkeys(t.speaker for t in parsed.turns))
             member_id = resolve_member(speakers, cfg.manager_name, conn)
+        if member_id is None:
+            skipped.append({"file": file_path.name, "reason": "no matching member"})
+            continue
 
         # Date fallback to file mtime
         date = parsed.date
@@ -100,8 +110,9 @@ def cmd_meeting_ingest(args: argparse.Namespace) -> None:
             mtime = file_path.stat().st_mtime
             date = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
 
-        # Duplicate check
-        if check_duplicate(parsed.source_file, member_id, date, conn):
+        # Skip known duplicates before LLM processing.
+        key = (parsed.source_file, member_id, date)
+        if check_duplicate(*key, conn):
             skipped.append({"file": file_path.name, "reason": "already ingested"})
             continue
 
@@ -115,28 +126,45 @@ def cmd_meeting_ingest(args: argparse.Namespace) -> None:
             items = extract_items(parsed.raw_text, cfg, llm_client)
             sentiment = analyze_sentiment(parsed.raw_text, cfg, llm_client)
 
-        # Store meeting
-        conn.execute(
-            """INSERT INTO meetings (member_id, date, source, source_file, raw_text, summary, sentiment_score)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (member_id, date, "transcript", parsed.source_file, parsed.raw_text, summary, sentiment),
-        )
-        meeting_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        with ExitStack() as cleanup:
+            with conn:
+                # Another importer may have finished since the first check.
+                cursor = conn.execute(
+                    """INSERT INTO meetings
+                       (source_file, member_id, date, source, raw_text, summary, sentiment_score)
+                       SELECT ?, ?, ?, 'transcript', ?, ?, ?
+                       WHERE NOT EXISTS (
+                           SELECT 1 FROM meetings WHERE source_file = ? AND member_id IS ? AND date IS ?
+                       )""",
+                    (*key, parsed.raw_text, summary, sentiment, *key),
+                )
+                if cursor.rowcount == 0:
+                    skipped.append({"file": file_path.name, "reason": "already ingested"})
+                    continue
 
-        # Store items
-        for item in items:
-            conn.execute(
-                "INSERT INTO meeting_items (meeting_id, kind, content, status) VALUES (?, ?, ?, 'open')",
-                (meeting_id, item["kind"], item["content"]),
-            )
+                meeting_id = cursor.lastrowid
+                for item in items:
+                    conn.execute(
+                        """INSERT INTO meeting_items (meeting_id, kind, content, status)
+                           VALUES (?, ?, ?, 'open')""",
+                        (meeting_id, item["kind"], item["content"]),
+                    )
 
-        conn.commit()
+                # Stage the copy before commit so a failed copy rolls back the meeting.
+                dest = TRANSCRIPTS_DIR / parsed.source_file
+                staged = None
+                if not dest.exists(follow_symlinks=False):
+                    TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+                    tmp = cleanup.enter_context(TemporaryDirectory(dir=TRANSCRIPTS_DIR))
+                    staged = Path(tmp) / parsed.source_file
+                    shutil.copy2(file_path, staged)
 
-        # Copy transcript to ~/.ascend/transcripts/
-        TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-        dest = TRANSCRIPTS_DIR / parsed.source_file
-        if not dest.exists():
-            shutil.copy2(file_path, dest)
+            # Publish only a committed meeting's copy, without replacing an earlier one.
+            if staged is not None:
+                try:
+                    dest.hardlink_to(staged)
+                except FileExistsError:
+                    pass  # Another importer saved this filename first.
 
         ingested.append({
             "file": file_path.name,
