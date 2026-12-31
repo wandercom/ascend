@@ -691,8 +691,8 @@ def _has_sync_gap(
 
 def _analysis_days(
     conn: sqlite3.Connection, member_id: int, window: _AnalysisWindow,
-) -> tuple[list[dict], int | None, str | None]:
-    """Return daily snapshots, the unapproved total if known, and any merge coverage gap."""
+) -> tuple[list[dict], int | None, str | None, set[str]]:
+    """Return days, approval evidence and dimensions with incomplete coverage."""
     from ascend.snapshot_days import _parsed, merge_days
 
     # Check each slice before collapsing days. One slice's counter can otherwise
@@ -700,6 +700,7 @@ def _analysis_days(
     snapshots = []
     unapproved: int | None = 0
     gap = None
+    missing: set[str] = set()
     # SELECT * also works on older, read-only schemas without window columns.
     for row in conn.execute(
         """SELECT * FROM performance_snapshots
@@ -711,24 +712,58 @@ def _analysis_days(
         merged = metrics.get("prs_merged")
         without = metrics.pop("prs_merged_without_human_approval", None)
         sources = metrics.get("source_availability")
-        if not isinstance(sources, dict) or sources.get("github") != "observed":
+        if not isinstance(sources, dict):
+            sources = {}
+        if sources.get("github") != "observed":
             gap = "GitHub approval evidence missing or unobserved"
+            missing.update((
+                "merges_per_week", "reviews_given", "stale_hours", "pr_cycle_p85_hours",
+            ))
         elif type(merged) is not int or merged < 0:
             gap = gap or "missing or invalid merge count"
+            missing.add("merges_per_week")
         elif type(without) is not int or not 0 <= without <= merged:
             unapproved = None
         elif unapproved is not None:
             unapproved += without
+        if sources.get("linear") != "observed":
+            missing.update(("reopened", "bug_share"))
+        for key in ("reviews_given", "reopened"):
+            count = metrics.get(key)
+            if type(count) is not int or count < 0:
+                missing.add(key)
         # A null or nonnumeric counter cannot be added to a later slice.
-        if not isinstance(merged, (int, float)):
-            metrics.pop("prs_merged", None)
+        for key in ("prs_merged", "reviews_given", "reopened"):
+            if not isinstance(metrics.get(key), (int, float)):
+                metrics.pop(key, None)
+        # With no ingredients, merge_days defaults an all-null reading to zero.
+        for key in ("pr_cycle_p85_hours", "bug_share"):
+            if metrics.get(key) is None:
+                metrics.pop(key, None)
         snapshots.append({**row, "metrics": metrics})
 
     if not snapshots:
-        return [], None, "no snapshot data in window"
-    if gap is None and _has_sync_gap(conn, snapshots, window):
-        gap = "gap in GitHub sync coverage"
-    return merge_days(snapshots), None if gap else unapproved, gap
+        return [], None, "no snapshot data in window", missing
+    if _has_sync_gap(conn, snapshots, window):
+        gap = gap or "gap in GitHub sync coverage"
+        missing.update(("merges_per_week", "reviews_given", "reopened"))
+    return merge_days(snapshots), None if gap else unapproved, gap, missing
+
+
+def _observed_zero(metrics: dict, key: str) -> bool:
+    """Distinguish a measured zero from an empty day's default reading."""
+    sources = metrics.get("source_availability")
+    source = "linear" if key == "bug_share" else "github"
+    if not isinstance(sources, dict) or sources.get(source) != "observed":
+        return False
+    # Older snapshots used completed issues and did not store cycle samples.
+    if key == "bug_share":
+        return metrics.get("issues_touched", metrics.get("issues_completed")) != 0
+    if key == "pr_cycle_p85_hours":
+        if "pr_cycle_hours" in metrics:
+            return bool(metrics["pr_cycle_hours"])
+        return metrics.get("prs_merged") != 0
+    return True  # Stale hours can be zero even with no open PRs.
 
 
 def _aggregate_member_metrics(
@@ -743,19 +778,21 @@ def _aggregate_member_metrics(
     analysis keeps its existing open-ended lookback. Rows for one day are
     read as one day.
     """
+    from ascend.analysis.peer_comparison import _measurement
     from ascend.worktime import days_ago
 
+    for_report = window is not None
     if window is None:
         window = _AnalysisWindow(days_ago(days - 1, load_config()))
-    rows, unapproved, gap = _analysis_days(conn, member_id, window)
+    rows, unapproved, gap, missing = _analysis_days(conn, member_id, window)
 
     agg: dict[str, Any] = {
         "reopened": 0, "prs_merged": 0, "commits": 0, "reviews_given": 0,
         "coauthored_commits": 0, "issues_completed": 0,
     }
-    cycle_vals: list[float] = []
-    stale_vals: list[float] = []
-    bug_vals: list[float] = []
+    readings: dict[str, list[float]] = {
+        "pr_cycle_p85_hours": [], "stale_hours": [], "bug_share": [],
+    }
     for row in rows:
         m = row["metrics"]
         agg["reopened"] += m.get("reopened", 0) or 0
@@ -764,12 +801,14 @@ def _aggregate_member_metrics(
         agg["reviews_given"] += m.get("reviews_given", 0) or 0
         agg["coauthored_commits"] += m.get("coauthored_commits", 0) or 0
         agg["issues_completed"] += m.get("issues_completed", 0) or 0
-        if m.get("pr_cycle_p85_hours"):
-            cycle_vals.append(float(m["pr_cycle_p85_hours"]))
-        if m.get("stale_hours"):
-            stale_vals.append(float(m["stale_hours"]))
-        if m.get("bug_share"):
-            bug_vals.append(float(m["bug_share"]))
+        for key, values in readings.items():
+            if for_report:
+                value = _measurement(m.get(key))
+                if value is not None and (value != 0 or _observed_zero(m, key)):
+                    values.append(value)
+            elif m.get(key):
+                # Outliers retain their existing nonzero daily averages.
+                values.append(float(m[key]))
 
     merged = agg["prs_merged"]
     if gap is None and not merged:
@@ -784,10 +823,17 @@ def _aggregate_member_metrics(
 
     weeks = max(days / 7.0, 1e-9)
     agg["merges_per_week"] = agg["prs_merged"] / weeks
-    agg["pr_cycle_p85_hours"] = (sum(cycle_vals) / len(cycle_vals)) if cycle_vals else 0.0
-    agg["stale_hours"] = (sum(stale_vals) / len(stale_vals)) if stale_vals else 0.0
-    agg["bug_share"] = (sum(bug_vals) / len(bug_vals)) if bug_vals else 0.0
+    for key, values in readings.items():
+        agg[key] = sum(values) / len(values) if values else 0.0
+        if not values:
+            missing.add(key)
     agg["snapshots"] = len(rows)
+    if for_report:
+        # Keep individual totals even when only part of the period was observed.
+        agg["measurements"] = {
+            key: agg[key] if rows and key not in missing else None
+            for _, key, _ in _ANALYSIS_DIMENSIONS
+        }
     return agg
 
 
@@ -1119,6 +1165,14 @@ def _analysis_profiles(
     visible: dict[int, dict] = {}
     for row in conn.execute("SELECT * FROM members"):
         m = dict(row)
+        profile = {"member_id": m["id"], "member": m["name"], "title": m.get("title")}
+        # Keep private status text off displayed profiles. A non-current member
+        # needs only roster fields for the helper to explain the exclusion.
+        peer = {**profile, "status": m.get("status"), "role": m.get("role"), "metrics": {}}
+        roster.append(peer)
+        if (m.get("status") or "").strip().lower() not in _CURRENT_STATUSES:
+            continue
+
         agg = _aggregate_member_metrics(conn, m["id"], days, window=window)
         tw = None
         try:
@@ -1131,14 +1185,22 @@ def _analysis_profiles(
             tw = None
         crit = _member_criticality(conn, m["id"])
         level = _parse_level(m.get("title"))
-        profile = {
-            "member_id": m["id"],
-            "member": m["name"],
-            "level": level,
-            "title": m.get("title"),
-            "tenure_weeks": tw,
-            "criticality": crit,
-            "has_data": agg["snapshots"] > 0,
+        profile.update(
+            level=level, tenure_weeks=tw, criticality=crit, has_data=agg["snapshots"] > 0,
+        )
+        peer.update(profile, metrics=agg["measurements"])
+
+        # Current members keep their individual results even when excluded from comparison.
+        if only_member and not (
+            only_member in (m["name"] or "").lower()
+            or only_member == str(m["id"])
+            or only_member == (m.get("github") or "").lower()
+        ):
+            continue
+        if only_team and "team_id" in m and str(m["team_id"]) != str(only_team):
+            continue
+        visible[m["id"]] = {
+            **profile,
             "cohort": cohort_key(level, tw, crit),
             "metrics": {
                 "merges_per_week": agg.get("merges_per_week", 0.0),
@@ -1154,23 +1216,8 @@ def _analysis_profiles(
                 "human_review_rate": agg["human_review_rate"],
             },
             "human_review_rate_reason": agg["human_review_rate_reason"],
+            "frameworks": frameworks_report(_fw_metrics(agg, days), period_days=days),
         }
-        # Status is needed for eligibility, but can contain private coaching notes.
-        roster.append({**profile, "status": m.get("status"), "role": m.get("role")})
-
-        # Current members keep their individual results even when excluded from comparison.
-        if (m.get("status") or "").strip().lower() not in _CURRENT_STATUSES:
-            continue
-        if only_member and not (
-            only_member in (m["name"] or "").lower()
-            or only_member == str(m["id"])
-            or only_member == (m.get("github") or "").lower()
-        ):
-            continue
-        if only_team and "team_id" in m and str(m["team_id"]) != str(only_team):
-            continue
-        profile["frameworks"] = frameworks_report(_fw_metrics(agg, days), period_days=days)
-        visible[m["id"]] = profile
 
     return roster, visible
 
@@ -1183,7 +1230,7 @@ def _analysis_standings(roster: list[dict], visible: dict[int, dict]) -> dict:
     visible_ids = set(visible)
     scope = {}
     for dim, key, _ in _ANALYSIS_DIMENSIONS:
-        values = {p["member_id"]: p["metrics"][key] for p in roster}
+        values = {p["member_id"]: p["metrics"].get(key) for p in roster}
         peers = compare_peers(roster, values, visible_ids)
         if not scope:
             scope["eligible_member_ids"] = peers["eligible_member_ids"]

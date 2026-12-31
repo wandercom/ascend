@@ -1,7 +1,9 @@
 """Peer comparisons in the offline analysis report (ANALYSIS_STANDARD.md §5)."""
 
 from contextlib import closing
+from datetime import UTC
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -10,8 +12,11 @@ from ascend.commands import coach
 from ascend.config import AscendConfig
 from ascend.db import get_connection, init_db
 from ascend.integrations import github
+from ascend.integrations.github_window import GithubRead
+from ascend.integrations.window_snapshot import store_window
 from ascend.snapshot_days import score_of
-from tests.sync_watermark_support import START
+from ascend.sync_windows import Window
+from tests.sync_watermark_support import HOUR, START
 from tests.test_analysis_human_review_rate import REPORT, _messages, _metrics, _store
 from tests.test_dashboard_eligibility import _json_rows
 from tests.test_reports import (
@@ -57,6 +62,15 @@ def seniors_with_manager(workspace: Path, seniors: dict) -> dict[str, int]:
     return seniors
 
 
+@pytest.fixture
+def fourth_senior(seniors: dict) -> dict:
+    member = _capture_json([
+        "roster-add", "Vela", "--title", "Senior Engineer", "--github", "vela",
+    ])
+    _capture(["roster-flag", "Vela", "criticality:standard"])
+    return {**member, "github": "vela"}
+
+
 def _eligible_ids(report):
     return {
         row["member_id"] if isinstance(row, dict) else row
@@ -93,6 +107,156 @@ def test_member_filter_keeps_all_measured_reviewers(seniors: dict) -> None:
     assert profile["standing"]["reviews_given"] == 1.22
     assert {n for path, n in _review_details(report) if "cohort_n" in path} == {3}
     assert _eligible_ids(report) == set(seniors.values())
+
+
+@pytest.mark.parametrize("state, expected, count", [
+    ("skipped", 1.00, 2),
+    ("observed", 1.34, 3),
+])
+def test_filtered_reviews_distinguish_skipped_github_from_zero(
+    workspace: Path, state: str, expected: float, count: int,
+) -> None:
+    _store(workspace, "Sori", _metrics(2, 1, 2))
+    _store(workspace, "Neri", _metrics(2, 1, 6))
+    _store(workspace, "Mavi", _metrics(0, 0, 0, state=state))
+
+    report = _capture_json(REPORT + ["--member", "Neri"])
+    profile, = report["engineers"]
+    assert profile["standing"]["reviews_given"] == expected
+    assert profile["comparisons"]["reviews_given"]["cohort_n"] == count
+    assert len(_eligible_ids(report)) == 3
+
+    peer, = _capture_json(REPORT + ["--member", "Mavi"])["engineers"]
+    assert peer["comparisons"]["reopened"]["cohort_n"] == 3
+    if state == "skipped":
+        assert peer["comparisons"]["reviews_given"]["gap"] == "missing_measurement"
+        assert "reviews_given" not in peer.get("standing", {})
+    else:
+        assert peer["standing"]["reviews_given"] == -1.07
+
+
+def test_missing_daily_readings_do_not_count_as_measured_zeros(workspace: Path) -> None:
+    _store(workspace, "Sori", _metrics(2, 1, 2))
+    _store(workspace, "Neri", _metrics(2, 1, 6))
+    _store(workspace, "Mavi", _metrics(0, 0, 0, state="skipped"))
+    _store(workspace, "Vela", _metrics(0, 0, 0))
+    profiles = _capture_json(REPORT)["engineers"]
+    assert len(profiles) == 4
+    for peer in profiles:
+        for key in ("stale_hours", "pr_cycle_p85_hours", "bug_share"):
+            assert peer["comparisons"][key] == {"cohort_n": 0, "gap": "missing_measurement"}
+            assert key not in peer["standing"]
+
+
+@pytest.mark.parametrize("reading, count", [(None, 3), (0.0, 4)])
+def test_split_day_preserves_null_and_zero_readings(
+    workspace: Path, fourth_senior: dict, reading: float | None, count: int,
+) -> None:
+    # Snapshots without daily ingredients carry the readings directly.
+    metrics = {
+        "source_availability": {"github": "observed", "linear": "observed"},
+        "prs_merged": 1, "issues_completed": 1, "reviews_given": 2,
+        "pr_cycle_p85_hours": reading, "bug_share": reading,
+    }
+    day = START.date().isoformat()
+    for _ in range(2):
+        _add_snapshot(workspace, fourth_senior["id"], day, metrics, score_of(metrics))
+    profile, = _capture_json(REPORT + ["--member", "Vela"])["engineers"]
+    assert profile["metrics"]["reviews_given"] == 4
+    for key in ("bug_share", "pr_cycle_p85_hours"):
+        assert profile["comparisons"][key]["cohort_n"] == count
+        expected_gap = "missing_measurement" if reading is None else None
+        assert profile["comparisons"][key]["gap"] == expected_gap
+        assert (key in profile["standing"]) == (reading is not None)
+
+
+@pytest.mark.parametrize("source, state", [
+    ("github", "unknown"),
+    ("linear", "unavailable"),
+])
+def test_partial_coverage_preserves_comparisons_from_the_other_source(
+    workspace: Path, seniors: dict, source: str, state: str,
+) -> None:
+    partial = _metrics(0, 0)
+    partial["source_availability"][source] = state
+    measured = _observed(2, 2, 4, reopened=0, bugs=0, stale=0, cycle=0)
+    _store(workspace, "Vela", partial, measured)
+
+    profile, = _capture_json(REPORT + ["--member", "Vela"])["engineers"]
+    assert profile["metrics"]["reviews_given"] == 4
+    assert profile["has_data"] is True
+    assert set(profile["comparisons"]) == {
+        "merges_per_week", "reviews_given", "human_review_rate", "reopened",
+        "bug_share", "stale_hours", "pr_cycle_p85_hours",
+    }
+    for key, comparison in profile["comparisons"].items():
+        provider = "linear" if key in ("reopened", "bug_share") else "github"
+        if provider == source:
+            assert comparison == {"cohort_n": 3, "gap": "missing_measurement"}
+            assert key not in profile["standing"]
+        else:
+            assert comparison == {"cohort_n": 4, "gap": None}
+            assert key in profile["standing"]
+
+
+@pytest.mark.parametrize("null_counter", [False, True])
+def test_split_day_cannot_hide_a_missing_review_counter(
+    workspace: Path, seniors: dict, null_counter: bool,
+) -> None:
+    partial = _metrics(0, 0)
+    if null_counter:
+        partial["reviews_given"] = None
+    else:
+        del partial["reviews_given"]
+    _add_snapshot(workspace, seniors["Sori"], START.date().isoformat(), partial, score_of(partial))
+    profile, = _capture_json(REPORT + ["--member", "Sori"])["engineers"]
+    assert profile["metrics"]["reviews_given"] == 2
+    assert profile["comparisons"]["reviews_given"] == {
+        "cohort_n": 2, "gap": "missing_measurement",
+    }
+    assert profile["comparisons"]["merges_per_week"] == {"cohort_n": 3, "gap": None}
+
+
+def test_sync_gap_withholds_review_standing_until_backfill(fourth_senior: dict) -> None:
+    read = GithubRead(
+        window=Window(since=START - 4 * HOUR, until=START), handles=["vela"],
+        reviews=[{"reviewer": "vela", "at": START - HOUR, "repo": "amber"}],
+    )
+    first = Window(since=read.window.since, until=START - 3 * HOUR)
+    last = Window(since=START - 2 * HOUR, until=START)
+    backfill = Window(since=first.until, until=last.since)
+    for windows, count, gap in [
+        ([first, last], 3, "missing_measurement"),
+        ([backfill], 4, None),
+    ]:
+        with closing(get_connection(coach.DB_PATH)) as conn, conn:
+            for window in windows:
+                store_window(conn, [fourth_senior], window, window.until, UTC, 24, read, None)
+        profile, = _capture_json(REPORT + ["--member", "Vela"])["engineers"]
+        assert profile["metrics"]["reviews_given"] == 1
+        assert profile["comparisons"]["reviews_given"] == {"cohort_n": count, "gap": gap}
+        assert ("reviews_given" in profile.get("standing", {})) == (gap is None)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_daily_averages_include_observed_zeros_but_omit_absent_readings(
+    workspace: Path, legacy: bool,
+) -> None:
+    busy = _observed(2, 1, 4, reopened=1, bugs=2, stale=8, cycle=6)
+    zero = _observed(2, 1, 0, reopened=0, bugs=0, stale=0, cycle=0)
+    idle = _metrics(0, 0)
+    if legacy:
+        # Older snapshots report completed issues and merges without the ingredients.
+        for metrics in (zero, idle):
+            metrics["issues_completed"] = metrics.pop("issues_touched")
+            del metrics["bug_issues"], metrics["pr_cycle_hours"]
+    _store(workspace, "Neri", busy, zero)
+    _store(workspace, "Sori", busy, idle)
+    profiles = {p["member"]: p for p in _capture_json(REPORT)["engineers"]}
+    for key, expected in [("stale_hours", 4), ("bug_share", 0.25), ("pr_cycle_p85_hours", 3)]:
+        assert profiles["Neri"]["metrics"][key] == expected
+        assert profiles["Sori"]["metrics"][key] == busy[key]
+        assert profiles["Neri"]["standing"][key] == -1
 
 
 def test_member_id_distinguishes_reviewers_with_the_same_name(seniors: dict) -> None:
@@ -192,6 +356,23 @@ def test_departed_member_explained_even_when_filtered(workspace: Path, seniors: 
     assert profile["standing"]["reviews_given"] == 1.22
     _assert_exclusion(report, "Vela", "departed")
     assert _eligible_ids(report) == set(seniors.values())
+
+
+@pytest.mark.parametrize("status", ["departed", "  ReSiGnEd "])
+def test_departed_exclusion_needs_no_snapshot_or_git_reads(
+    workspace: Path, seniors: dict, monkeypatch: pytest.MonkeyPatch, status: str,
+) -> None:
+    _store(workspace, "Vela", _metrics(4, 1, 90))
+    _capture(["roster-edit", "Vela", "--status", status])
+    aggregate = Mock(wraps=coach._aggregate_member_metrics)
+    first_commit = Mock(wraps=github.first_commit_date)
+    monkeypatch.setattr(coach, "_aggregate_member_metrics", aggregate)
+    monkeypatch.setattr(github, "first_commit_date", first_commit)
+
+    report = _capture_json(REPORT + ["--member", "Neri"])
+    _assert_exclusion(report, "Vela", "departed")
+    assert {call.args[1] for call in aggregate.call_args_list} == set(seniors.values())
+    assert {call.args[0] for call in first_commit.call_args_list} == {"neri", "sori", "mavi"}
 
 
 def test_eligible_member_without_snapshots_is_unmeasured(seniors: dict) -> None:
