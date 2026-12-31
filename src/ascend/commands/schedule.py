@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import shlex
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from typing import Optional
 
@@ -13,18 +14,69 @@ from ascend.config import DB_PATH, SCHEDULES_DIR, load_config
 from ascend.db import get_connection
 from ascend.output import format_table, render_output
 from ascend.scheduler import (
+    biweekly_due,
     compute_next_run,
     describe_cron,
+    is_biweekly_launch,
+    is_biweekly_rule,
     remove_plist,
     schedule_rule,
     schedule_to_cron,
-    should_run_schedule,
+    upgrade_biweekly_plist,
     write_plist,
 )
 
 
 def _get_conn() -> sqlite3.Connection:
     return get_connection(DB_PATH)
+
+
+def downgrade_biweekly_rules() -> None:
+    """Restore numeric cron fields before installing a pre-biweekly binary.
+
+    Pause the launch agents first (older binaries have no occurrence guard).
+    With this version still installed, run
+    python -c "from ascend.commands import schedule; schedule.downgrade_biweekly_rules()"
+    """
+    with closing(_get_conn()) as conn, conn:
+        rows = conn.execute("SELECT id, cron_expr FROM schedules WHERE cron_expr LIKE '%#%'")
+        for row in rows.fetchall():
+            old = row["cron_expr"]
+            numeric = schedule_rule(old, downgrade=True)
+            if numeric != old:
+                conn.execute(
+                    "UPDATE schedules SET cron_expr = ? WHERE id = ? AND cron_expr = ?",
+                    (numeric, row["id"], old),
+                )
+
+
+def _stored_rule(cron_expr: str) -> str:
+    # The old CLI had no clock option. Only its exact 09:00 encoding can
+    # identify a biweekly job in the absence of an explicit occurrence rule.
+    if cron_expr.startswith("0 9 ") or is_biweekly_rule(cron_expr):
+        return schedule_rule(cron_expr)
+    return cron_expr
+
+
+def _upgrade_rule(
+    conn: sqlite3.Connection, row: sqlite3.Row, rule: str, *, enable: bool = False,
+) -> str:
+    """Check the installed agent on upgrade or enable, while holding the original row."""
+    stored = row["cron_expr"]
+    if rule == stored and not (enable and is_biweekly_rule(rule)):
+        return rule
+    # Another caller may have replaced the schedule while its command ran.
+    # Reserve the writer before touching the agent, which is keyed by name.
+    conn.execute("BEGIN IMMEDIATE")
+    current = conn.execute(
+        "SELECT 1 FROM schedules WHERE id = ? AND cron_expr = ?", (row["id"], stored),
+    ).fetchone()
+    if not current:
+        return rule
+    rule = upgrade_biweekly_plist(row["name"], stored, rule, SCHEDULES_DIR)
+    if rule != stored:
+        conn.execute("UPDATE schedules SET cron_expr = ? WHERE id = ?", (rule, row["id"]))
+    return rule
 
 
 # ---- Schedule: List ----
@@ -93,7 +145,8 @@ def cmd_schedule_add(args: argparse.Namespace) -> None:
         render_output({"error": str(e)}, json_mode=True)
         return
 
-    cron_expr = schedule_rule(cron_expr)
+    if getattr(args, "biweekly", None):
+        cron_expr = schedule_rule(cron_expr)
     next_run = compute_next_run(cron_expr)
 
     conn.execute(
@@ -169,6 +222,26 @@ def cmd_schedule_remove(args: argparse.Namespace) -> None:
 
 # ---- Schedule: Run ----
 
+def _claim_biweekly_run(
+    conn: sqlite3.Connection, row: sqlite3.Row, rule: str, now: datetime,
+) -> Optional[str]:
+    """Advance a due occurrence before dispatch. Only the winner gets the next date."""
+    following = compute_next_run(rule, after=now)
+    if not following:
+        return None
+
+    # Recheck under SQLite's write lock. Commit before running a command that
+    # may itself need to write to this database.
+    with conn:
+        claimed = conn.execute(
+            """UPDATE schedules SET next_run = ?
+               WHERE id = ? AND enabled AND cron_expr = ?
+               AND (next_run IS NULL OR next_run <= ?)""",
+            (following, row["id"], row["cron_expr"], now.strftime("%Y-%m-%d %H:%M")),
+        )
+    return following if claimed.rowcount else None
+
+
 def cmd_schedule_run(args: argparse.Namespace) -> None:
     """Run a schedule immediately."""
     conn = _get_conn()
@@ -182,8 +255,9 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
         return
 
     command = row["command"]
-    cron_expr = row["cron_expr"]
-    if not should_run_schedule(name, cron_expr, row["enabled"]):
+    cron_expr = _stored_rule(row["cron_expr"])
+    launched_at = datetime.now() if is_biweekly_launch(name) else None
+    if launched_at and (not row["enabled"] or not biweekly_due(cron_expr, launched_at)):
         conn.close()
         return
 
@@ -197,6 +271,13 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
     # Strip leading 'ascend' from stored command — main() expects args only, not program name
     if argv and argv[0] == "ascend":
         argv = argv[1:]
+    next_run = None
+    if launched_at:
+        next_run = _claim_biweekly_run(conn, row, cron_expr, launched_at)
+        if not next_run:
+            conn.close()
+            return
+
     error = None
     try:
         if json_mode:
@@ -214,15 +295,24 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
     except Exception as e:
         error = str(e)
 
-    # Save the explicit rule for older schedules too. The name may have
-    # been reused while the command ran, so update only the original row.
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    cron_expr = schedule_rule(cron_expr)
-    next_run = compute_next_run(cron_expr)
-    conn.execute(
-        "UPDATE schedules SET last_run = ?, next_run = ?, cron_expr = ? WHERE id = ?",
-        (now_str, next_run, cron_expr, row["id"]),
-    )
+    now = datetime.now()
+    now_str = now.strftime("%Y-%m-%d %H:%M")
+    if launched_at:
+        # The claim already advanced next_run. Do not undo a concurrent disable.
+        conn.execute("UPDATE schedules SET last_run = ? WHERE id = ?", (now_str, row["id"]))
+    else:
+        try:
+            cron_expr = _upgrade_rule(conn, row, cron_expr)
+        except (OSError, ValueError) as e:
+            # The manual run took place. Leave the rule eligible for a retry.
+            conn.rollback()
+            error = error or str(e)
+        next_run = compute_next_run(cron_expr, after=now)
+        conn.execute(
+            """UPDATE schedules SET last_run = ?,
+               next_run = CASE WHEN enabled = ? THEN ? ELSE next_run END WHERE id = ?""",
+            (now_str, row["enabled"], next_run, row["id"]),
+        )
     conn.commit()
     conn.close()
 
@@ -253,11 +343,17 @@ def cmd_schedule_enable(args: argparse.Namespace) -> None:
         render_output({"error": f"schedule '{name}' not found"}, json_mode=True)
         return
 
-    cron_expr = schedule_rule(row["cron_expr"])
+    cron_expr = _stored_rule(row["cron_expr"])
+    try:
+        cron_expr = _upgrade_rule(conn, row, cron_expr, enable=True)
+    except (OSError, ValueError) as e:
+        conn.close()
+        render_output({"error": str(e)}, json_mode=True)
+        return
     next_run = compute_next_run(cron_expr)
     conn.execute(
-        "UPDATE schedules SET enabled = 1, next_run = ?, cron_expr = ? WHERE id = ?",
-        (next_run, cron_expr, row["id"]),
+        "UPDATE schedules SET enabled = 1, next_run = ? WHERE id = ?",
+        (next_run, row["id"]),
     )
     conn.commit()
     conn.close()
