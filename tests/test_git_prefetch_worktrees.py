@@ -149,6 +149,49 @@ class ControlledProbe(Thread):
         self.ready.wait()
 
 
+@pytest.fixture(autouse=True)
+def control_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wait for the actual result unless the test explicitly stalls a lookup."""
+    if hasattr(git_prefetch, "Thread"):
+        monkeypatch.setattr(git_prefetch, "Thread", ControlledProbe)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_relative_gitdir_during_delayed_open(tmp_path: Path, partial: bool) -> None:
+    repo = checkout(tmp_path, "../vault/reed.git")
+    git_dir = tmp_path / "vault" / "reed.git"
+    if partial:
+        promisor(git_dir)
+    else:
+        (git_dir / "objects" / "pack").mkdir(parents=True)
+
+    release = Event()
+    pending: list[ControlledProbe] = []
+    original = Path.open
+
+    def delayed_open(path: Path, mode: str) -> IO[bytes]:
+        worker = current_thread()
+        if path == repo / ".git" and isinstance(worker, ControlledProbe):
+            pending.append(worker)
+            worker.ready.set()
+            release.wait()
+        return original(path, mode)
+
+    git = Mock(return_value=("", "", 1))
+    assert git_prefetch.is_partial(repo) is partial
+    with patch.object(Path, "open", delayed_open):
+        try:
+            git_prefetch.prefetch(repo, SINCE, git)
+            assert len(pending) == 1
+            assert git_prefetch.is_partial(repo) is partial
+        finally:
+            release.set()
+            for worker in pending:
+                worker.finish()
+    assert git_prefetch.is_partial(repo) is partial
+    git.assert_not_called()
+
+
 @pytest.mark.parametrize("pointer", [".git", "commondir"])
 def test_stalled_pointer_leaves_history_under_its_deadline(linked: Path, pointer: str) -> None:
     entered = Event()
@@ -168,7 +211,6 @@ def test_stalled_pointer_leaves_history_under_its_deadline(linked: Path, pointer
 
     with (
         patch.object(Path, "open", stalled_open),
-        patch.object(git_prefetch, "Thread", ControlledProbe),
         patch.object(
             ControlledProbe, "join", autospec=True, side_effect=ControlledProbe.join,
         ) as wait,
@@ -218,7 +260,6 @@ def test_completed_probe_prefetches_before_history(linked: Path) -> None:
         return git(command[3:], text_in)
 
     with (
-        patch.object(git_prefetch, "Thread", ControlledProbe),
         patch.object(git_history, "time") as clock,
         patch.object(git_history, "_run", side_effect=run) as commands,
     ):
@@ -227,6 +268,20 @@ def test_completed_probe_prefetches_before_history(linked: Path) -> None:
     assert "--numstat" in commands.call_args.args[1]
     assert history.status == "complete"
     assert git.batches == [[missing]]
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_git_directory_detection_without_a_worker(tmp_path: Path, symlink: bool) -> None:
+    repo = tmp_path / "reed"
+    repo.mkdir()
+    git_dir = tmp_path / "vault" if symlink else repo / ".git"
+    git_dir.mkdir()
+    if symlink:
+        (repo / ".git").symlink_to(git_dir, target_is_directory=True)
+    with patch("threading.Thread.start", side_effect=RuntimeError("can't start new thread")):
+        assert not git_prefetch.is_partial(repo)
+        promisor(git_dir)
+        assert git_prefetch.is_partial(repo)
 
 
 def test_unavailable_probe_leaves_normal_history_read(linked: Path) -> None:

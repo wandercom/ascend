@@ -51,13 +51,13 @@ def _read_git_path(pointer: Path, prefix: bytes = b"") -> Path:
     return pointer.parent / os.fsdecode(target)
 
 
-def is_partial(repo: Path) -> bool:
-    """Whether ``repo`` holds packs from a remote that left objects out."""
+def _probe_partial(repo: Path) -> bool:
+    """Limit the optional lookup while prefetch shares the history deadline."""
     result: Future[bool] = Future()
 
     def probe() -> None:
         try:
-            result.set_result(_has_promisor_pack(repo))
+            result.set_result(is_partial(repo))
         except BaseException as exc:
             result.set_exception(exc)
 
@@ -72,7 +72,8 @@ def is_partial(repo: Path) -> bool:
     return result.done() and result.result()
 
 
-def _has_promisor_pack(repo: Path) -> bool:
+def is_partial(repo: Path) -> bool:
+    """Whether ``repo`` holds packs from a remote that left objects out."""
     git_dir = repo / ".git"
     try:
         if git_dir.is_file():
@@ -106,7 +107,7 @@ def changed_blobs(raw_log: str) -> list[str]:
 def prefetch(repo: Path, since_text: str, run: Run) -> None:
     """Download the contents the history read since ``since_text`` will need."""
     try:
-        if is_partial(repo):
+        if _probe_partial(repo):
             _prefetch(since_text, run)
     except TimeoutError:
         raise
