@@ -18,7 +18,8 @@ from pydantic import BaseModel, ConfigDict
 from ascend import clock
 from ascend.integrations import github_metrics, linear_window, window_snapshot
 from ascend.integrations.github_window import GithubRead, read_github
-from ascend.integrations.linear_window import LinearRead, linear_setup, read_linear
+from ascend.integrations.linear_history import read_linear_for_sync
+from ascend.integrations.linear_window import LinearRead, linear_setup
 from ascend.sync_state import advance_watermark, get_watermark
 from ascend.sync_windows import Window, WindowRequest, plan_window, read_request
 from ascend.worktime import iso_utc, parse_instant, workspace_zone
@@ -153,7 +154,7 @@ def linear_read(run: SyncRun, window: Window) -> LinearRead:
         return LinearRead(status="failed", reason=run.member_missing, since=window.since)
     names = [run.member["name"]] if run.member else [m["name"] for m in run.roster]
     try:
-        return read_linear(api_key, team_ids, names, window.since)
+        return read_linear_for_sync(api_key, team_ids, names, window.since)
     except Exception as exc:
         return LinearRead(status="failed", reason=_crashed(exc), since=window.since)
 
