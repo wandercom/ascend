@@ -1,14 +1,27 @@
 """Check the published database interface without calling its stubs."""
 
+import importlib.util
 import inspect
+import runpy
 import sqlite3
+import sys
 from pathlib import Path
 from typing import get_type_hints
 
 import pytest
 
 from ascend import db
-from contracts.contracts_contracts_src_ascend_db_interface_interface import interface
+
+STUB = (
+    Path(__file__).resolve().parents[2]
+    / "contracts"
+    / "contracts_contracts_src_ascend_db_interface_interface"
+    / "interface.py"
+)
+spec = importlib.util.spec_from_file_location("interface", STUB)
+assert spec is not None and spec.loader is not None
+interface = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(interface)
 
 
 def test_schema_exports_match_implementation():
@@ -40,3 +53,19 @@ def test_health_check_result_fields():
         "version": int,
         "tables": dict,
     }
+
+
+@pytest.mark.parametrize("include_root", [True, False])
+def test_collection_with_src_on_path(monkeypatch, include_root):
+    root = Path(__file__).resolve().parents[2]
+    paths = [entry for entry in sys.path if Path(entry).resolve() != root]
+    monkeypatch.setattr(sys, "path", paths)
+    monkeypatch.syspath_prepend(str(root / "src"))
+    if include_root:
+        monkeypatch.syspath_prepend(str(root))
+    for name in list(sys.modules):
+        if name == "contracts" or name.startswith("contracts."):
+            monkeypatch.delitem(sys.modules, name)
+
+    namespace = runpy.run_path(__file__)
+    assert namespace["interface"].SCHEMA_VERSION == db.SCHEMA_VERSION
