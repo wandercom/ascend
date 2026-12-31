@@ -13,13 +13,14 @@ import sys
 from datetime import timedelta
 from typing import Any, Optional
 
+from ascend import clock
 from ascend.audit import log_operation
 from ascend.commands import sync_sources as sources
 from ascend.config import DB_PATH, load_config
 from ascend.db import get_connection
 from ascend.output import exit_with_error, render_output
-from ascend.sync_windows import SOURCES, Window
-from ascend.worktime import TimeError, day_start, local_date
+from ascend.sync_windows import SOURCES, Window, read_request
+from ascend.worktime import TimeError, day_start, local_date, workspace_zone
 
 
 def _get_conn() -> sqlite3.Connection:
@@ -39,19 +40,23 @@ def _resolve_member(member: str, conn: sqlite3.Connection) -> Optional[dict]:
 
 
 def _begin(args: argparse.Namespace) -> sources.SyncRun:
-    """Open the workspace and fix the run. A bad --hours/--since is a usage
-    error: exit 2 before anything is read or stored."""
+    """Check the window first because opening the database can create or migrate it."""
     config = load_config()
-    conn = _get_conn()
+    hours = getattr(args, "hours", None)
+    since_text = getattr(args, "since", None)
+    conn = None
     try:
+        zone = workspace_zone(config)
+        read_request(hours, since_text, clock.now(), zone)
+        conn = _get_conn()
         return sources.start_run(
-            conn, config, hours=getattr(args, "hours", None),
-            since_text=getattr(args, "since", None),
+            conn, config, hours=hours, since_text=since_text,
             member_filter=getattr(args, "member", None),
             resolve_member=_resolve_member,
         )
     except TimeError as exc:
-        conn.close()
+        if conn is not None:
+            conn.close()
         exit_with_error(str(exc))
 
 
