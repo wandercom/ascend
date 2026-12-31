@@ -6,6 +6,7 @@ Ported from daily-report, adapted for Ascend.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from datetime import datetime
@@ -154,36 +155,55 @@ def fetch_channel_activity(
     if not channel_id:
         return _channel_error(channel_name, f"channel not found: #{channel_name}")
 
-    oldest = str(since.timestamp())
+    oldest = since.timestamp()
+    latest = until.timestamp() if until is not None else None
     all_messages: list[dict[str, Any]] = []
+    received = 0  # Error reports count whole pages before window and subtype filtering.
     cursor = None
     seen_cursors: set[str] = set()
 
     while True:
         params: dict[str, Any] = {
-            "channel": channel_id, "oldest": oldest, "limit": 200, "inclusive": "true",
+            "channel": channel_id, "oldest": str(oldest), "limit": 200, "inclusive": "true",
         }
-        if until is not None:
-            params["latest"] = str(until.timestamp())
+        if latest is not None:
+            params["latest"] = str(latest)
         if cursor:
             params["cursor"] = cursor
         result = _api(token, "conversations.history", params)
+        if latest is not None and result is not None and not isinstance(result, dict):
+            return _channel_error(channel_name, "invalid history response", received)
         if result is None or not result.get("ok"):
             error = result.get("error", "unknown") if result else "no response"
-            return _channel_error(channel_name, error, len(all_messages))
-        all_messages.extend(result.get("messages", []))
+            if latest is not None and not error:
+                error = "history request failed without error details"
+            return _channel_error(channel_name, error, received)
+
+        if latest is None:
+            all_messages.extend(result.get("messages", []))
+            received = len(all_messages)
+        else:
+            messages = result.get("messages")
+            if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+                error = "missing or invalid history messages (expected a list of objects)"
+                return _channel_error(channel_name, error, received)
+            for message in messages:
+                stamp = _message_timestamp(message.get("ts"))
+                if stamp is None:
+                    error = "missing or invalid history message timestamp (ts)"
+                    return _channel_error(channel_name, error, received)
+                # Slack includes both bounds. Count the upper boundary in the next run.
+                if oldest <= stamp < latest:
+                    all_messages.append(message)
+            received += len(messages)
+
         try:
             cursor = _next_cursor(result, seen_cursors)
         except _PaginationError as exc:
             error = f"history pagination failed: {exc}"
-            return _channel_error(channel_name, error, len(all_messages))
+            return _channel_error(channel_name, error, received)
         if cursor is None:
             break
-
-    # Slack's bounds are inclusive at both ends; keep the window half-open so a
-    # message on a boundary is counted by exactly one run.
-    if until is not None:
-        all_messages = [m for m in all_messages if _in_window(m, since, until)]
 
     # Filter bot/system messages
     real = [m for m in all_messages
@@ -198,13 +218,15 @@ def fetch_channel_activity(
     }
 
 
-def _in_window(message: dict[str, Any], since: datetime, until: datetime) -> bool:
-    """True when the message time is in ``[since, until)`` (kept if unreadable)."""
+def _message_timestamp(value: Any) -> float | None:
+    """Return a finite timestamp for window comparisons, or None if unreadable."""
+    if isinstance(value, bool):
+        return None
     try:
-        stamp = float(message.get("ts", ""))
-    except (TypeError, ValueError):
-        return True
-    return since.timestamp() <= stamp < until.timestamp()
+        stamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return stamp if math.isfinite(stamp) else None
 
 
 def detect_signals(text: str) -> list[str]:
