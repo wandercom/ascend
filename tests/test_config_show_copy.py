@@ -3,7 +3,7 @@
 import json
 import re
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import patch
 
 import pytest
@@ -60,13 +60,30 @@ def test_config_show_copies_json(
     assert clipboard == [output]
 
 
+@pytest.fixture
+def peer_pool(schedule: str, monkeypatch: pytest.MonkeyPatch) -> ThreadPoolExecutor:
+    if schedule == "delayed":
+        result = Future.result
+
+        def delayed_result(future: Future[int | None], timeout: float | None = None) -> int | None:
+            # Model a peer that finishes after any deadline, without sleeping.
+            if timeout is not None:
+                raise TimeoutError
+            return result(future)
+
+        monkeypatch.setattr(Future, "result", delayed_result)
+
+    return ThreadPoolExecutor(max_workers=1)
+
+
 @pytest.mark.parametrize("copy", [False, True], ids=["no-copy", "copy"])
 @pytest.mark.parametrize("options", [(), ("--json",)], ids=["text", "json"])
-@pytest.mark.parametrize("nested", [False, True], ids=["concurrent", "nested"])
+@pytest.mark.parametrize("schedule", ["concurrent", "nested", "delayed"])
 def test_config_show_keeps_concurrent_command_output_separate(
-    copy: bool, options: tuple[str, ...], nested: bool,
+    copy: bool, options: tuple[str, ...], schedule: str, peer_pool: ThreadPoolExecutor,
     clipboard: list[str], capsys: pytest.CaptureFixture[str],
 ) -> None:
+    nested = schedule == "nested"
     cfg = AscendConfig(github_org="ridge-lab")
     save_config(cfg)
     argv = ["config-show", *options]
@@ -77,7 +94,7 @@ def test_config_show_keeps_concurrent_command_output_separate(
         current = load_config()
         # Finish another CLI call between reading and printing this configuration.
         command = ["config", "set", "github_org", "pine-lab", *options]
-        result = main(command) if nested else pool.submit(main, command).result(timeout=30)
+        result = main(command) if nested else pool.submit(main, command).result()
         assert result in (None, 0)
         # The other command's output must already be visible to its caller.
         peer_output = capsys.readouterr().out
@@ -89,10 +106,7 @@ def test_config_show_keeps_concurrent_command_output_separate(
 
     if copy:
         argv.append("--copy")
-    with (
-        ThreadPoolExecutor(max_workers=1) as pool,
-        patch.object(init, "load_config", load_during_set),
-    ):
+    with peer_pool as pool, patch.object(init, "load_config", load_during_set):
         assert main(argv) in (None, 0)
 
     output = capsys.readouterr().out
@@ -107,8 +121,9 @@ def test_config_show_keeps_concurrent_command_output_separate(
     ]
 
 
+@pytest.mark.parametrize("schedule", ["concurrent", "delayed"])
 def test_overlapping_config_show_copies_keep_their_own_snapshots(
-    clipboard: list[str], capsys: pytest.CaptureFixture[str],
+    peer_pool: ThreadPoolExecutor, clipboard: list[str], capsys: pytest.CaptureFixture[str],
 ) -> None:
     first = AscendConfig(github_org="ridge-lab")
     second = AscendConfig(github_org="pine-lab")
@@ -121,15 +136,11 @@ def test_overlapping_config_show_copies_keep_their_own_snapshots(
         if current == first:
             save_config(second)
             peer = pool.submit(main, ["config", "show", "--json", "--copy"])
-            # Bound the wait if a lock ever spans both handlers again.
-            result = peer.result(timeout=30)
+            result = peer.result()
             assert result in (None, 0)
         return current
 
-    with (
-        ThreadPoolExecutor(max_workers=1) as pool,
-        patch.object(init, "load_config", load_during_copy),
-    ):
+    with peer_pool as pool, patch.object(init, "load_config", load_during_copy):
         assert main(["config-show", "--json", "--copy"]) in (None, 0)
 
     assert init.render_output is original
