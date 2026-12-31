@@ -97,13 +97,14 @@ def watermark_health(
 ) -> dict[str, dict[str, Any]]:
     """Per-source watermark, its age in hours and whether it is stale."""
     health: dict[str, dict[str, Any]] = {}
+    stale_after = timedelta(hours=STALE_AFTER_HOURS)
     for source in SOURCES:
         mark = get_watermark(conn, source) if conn is not None else None
-        age = None if mark is None else round((now - mark).total_seconds() / 3600.0, 2)
+        age = None if mark is None else now - mark
         health[source] = {
             "watermark": iso_utc(mark),
-            "age_hours": age,
-            "stale": age is not None and age > STALE_AFTER_HOURS,
+            "age_hours": None if age is None else round(age.total_seconds() / 3600.0, 2),
+            "stale": age is not None and age > stale_after,
         }
     return health
 
