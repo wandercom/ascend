@@ -111,6 +111,42 @@
           "default": "None",
           "description": "Optional manager name",
           "validators": []
+        },
+        {
+          "name": "timezone",
+          "type_ref": "Optional[str]",
+          "required": false,
+          "default": "",
+          "description": "IANA time zone for snapshot days. An empty string (the default) or whitespace selects the machine's local zone.",
+          "validators": []
+        },
+        {
+          "name": "git_log_timeout_seconds",
+          "type_ref": "Optional[int]",
+          "required": false,
+          "default": "300",
+          "description": "Time limit in seconds for one repository's git log (whole number of 1 or more)",
+          "validators": [
+            {
+              "kind": "custom",
+              "expression": "isinstance(v, int) and not isinstance(v, bool) and v >= 1",
+              "error_message": "git_log_timeout_seconds must be a whole number of 1 or more"
+            }
+          ]
+        },
+        {
+          "name": "git_workers",
+          "type_ref": "Optional[int]",
+          "required": false,
+          "default": "8",
+          "description": "Number of repositories fetched and read concurrently (whole number of 1 or more)",
+          "validators": [
+            {
+              "kind": "custom",
+              "expression": "isinstance(v, int) and not isinstance(v, bool) and v >= 1",
+              "error_message": "git_workers must be a whole number of 1 or more"
+            }
+          ]
         }
       ],
       "item_type": "",
@@ -143,8 +179,14 @@
           "error_data": {}
         },
         {
+          "name": "config_error",
+          "condition": "git_log_timeout_seconds or git_workers is not a whole number of 1 or more. Strings, floats and booleans are invalid.",
+          "error_type": "ConfigError",
+          "error_data": {}
+        },
+        {
           "name": "pydantic_validation_error",
-          "condition": "Loaded YAML data fails Pydantic validation",
+          "condition": "Field validation fails and no setting triggers ConfigError",
           "error_type": "pydantic.ValidationError",
           "error_data": {}
         },
