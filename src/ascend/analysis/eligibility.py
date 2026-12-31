@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from itertools import pairwise
 
 
 _ROLE_EXCLUSIONS = (
@@ -20,9 +21,14 @@ _ROLE_EXCLUSIONS = (
 )
 
 _INTERN_ROLE = re.compile(r"\bintern(?:ship)?\b")
-_INTERN_RESPONSIBILITY = re.compile(
-    r"\bmentor(?:ing|ship)?\b|"
-    r"\b(?:coach|buddy|advisor|supervisor|coordinator|recruiter|trainer|onboarding|lead)\W*$"
+_INTERN_JOB = re.compile(r"\b(?:engineer(?:ing)?|developer|swe)\b")
+_SUPPORT_ROLES = r"coach|buddy|advisor|supervisor|coordinator|recruiter|trainer|onboarding|lead"
+_DUTY_BEFORE_INTERN = re.compile(
+    rf"\b(?:mentor(?:ing|ship)?|{_SUPPORT_ROLES}) (?:for|to|of)\b|"
+    r"\bmentoring(?: an?| the)?$"
+)
+_DUTY_AFTER_INTERN = re.compile(
+    rf"\bmentor(?:ing|ship)?\b|\b(?:{_SUPPORT_ROLES})$"
 )
 
 _DASHBOARD_REASONS = {
@@ -57,11 +63,22 @@ def excluded_role(title: str | None) -> str | None:
         if re.search(pattern, role):
             return reason
 
-    # "Intern" may describe a responsibility like "Intern Program Mentor".
-    # Keep title segments separate so this can't hide an actual internship.
+    # Keep separate titles distinct and check both sides of each intern reference.
     if _INTERN_ROLE.search(role):
-        for part in re.split(r"[,;:/|()&+–—]|\s-\s|\b(?:and|for)\b", title):
-            for qualifier in _INTERN_ROLE.split(part)[1:]:
-                if not _INTERN_RESPONSIBILITY.search(qualifier):
+        for part in re.split(r"[^\w\s-]+|\s-\s|\band\b", title):
+            segment = re.sub(r"\W+", " ", part)
+            for before, after in pairwise(_INTERN_ROLE.split(segment)):
+                if not _is_intern_duty(before, after):
                     return "intern"
     return None
+
+
+def _is_intern_duty(before: str, after: str) -> bool:
+    if _DUTY_BEFORE_INTERN.search(before.rstrip()):
+        return True
+
+    # "Intern Program Mentor" describes a duty. In "Intern Software Engineer"
+    # the job is already explicit, even if a mentoring duty follows it.
+    qualifier = after.partition(" for ")[0].strip()
+    duty = _DUTY_AFTER_INTERN.search(qualifier)
+    return duty is not None and not _INTERN_JOB.search(qualifier, 0, duty.start())

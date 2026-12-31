@@ -29,6 +29,12 @@ EXCLUDED_TITLES = [
     ("P.M.", "Product Manager (PM)", "product_manager"),
     ("Engineering Internship", "Intern", "intern"),
     ("Intern SWE", "Intern", "intern"),
+    ("Intern Software Engineer", "Intern", "intern"),
+    ("Intern Software Engineer • Peer Mentor", "Intern", "intern"),
+    ("Engineering Intern • Peer Mentor", "Intern", "intern"),
+    ("Intern Backend Developer Peer Mentor", "Intern", "intern"),
+    ("Intern Mentor & Engineering Intern", "Intern", "intern"),
+    ("Mentoring Program Intern", "Intern", "intern"),
 ]
 
 
@@ -76,6 +82,13 @@ def test_excluded_role_cannot_shift_peer_scores(roster, reviews, title, reason) 
 
 @pytest.mark.parametrize("title", [
     "Software Engineer, Intern Mentor", "Intern Mentor & Software Engineer",
+    "Software Engineer, Intern Program Mentor",
+    "Software Engineer, Mentor for the Intern Program",
+    "Software Engineer, Intern Technical Mentor",
+    "Software Engineer, Mentor for the Summer Intern Program",
+    "Software Engineer, Mentoring the Intern Program",
+    "Software Engineer, Coach for the Intern Program",
+    "Software Engineer, Intern Mentor for the Internship Program",
 ])
 def test_intern_mentor_contributes_two_reviews(roster, reviews, title) -> None:
     assert exclusion_reason("active", title) is None
@@ -88,6 +101,7 @@ def test_intern_mentor_contributes_two_reviews(roster, reviews, title) -> None:
 
 @pytest.mark.parametrize("status,role", [
     ("pip", "Software Development Engineer"),
+    ("pip", "Software Engineer, MENTOR_for_the_Intern-Program"),
     ("needs_attention", "Software Engineer, Intern Mentor"),
 ])
 def test_coaching_status_with_role_but_no_title(roster, reviews, status, role) -> None:
