@@ -21,7 +21,7 @@ LOCK = re.compile(
 GEN = re.compile(
     r"(^|/)(dist|build|out|\.next|generated|__generated__|vendor|third_party"
     r"|node_modules|\.terraform)/|\.(d\.ts|min\.js|min\.css|bundle\.js|pb\.go|gen\.go)$"
-    r"|_pb2\.py$"
+    r"|_pb2\.py$|\.(?i:(g|designer)\.cs)$"
 )
 BIN = re.compile(
     r"\.(sqlite|db|png|jpe?g|gif|ico|svg|woff2?|ttf|eot|pdf|zip|gz|tar|parquet"
@@ -39,10 +39,11 @@ DATA = re.compile(
 DATA_EXT = re.compile(r"\.(json|ya?ml|csv|tsv|ndjson|jsonl|txt)$", re.I)
 TEST = re.compile(
     r"(^|/)(tests?|__tests__|spec|e2e|integration|__integration__)/"
-    r"|\.(test|spec)\.[a-z]+$", re.I,
+    r"|\.(test|spec)\.[a-z]+$"
+    r"|(^|[./])(unit|integration)?tests?/.*\.cs$", re.I,
 )
 CODE = re.compile(
-    r"\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|kt|swift|scala|sql|sh|bash|tf|vue|svelte)$",
+    r"\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|cs|java|kt|swift|scala|sql|sh|bash|tf|vue|svelte)$",
     re.I,
 )
 DOC = re.compile(r"\.(md|mdx|txt|rst|adoc)$|(^|/)docs?/", re.I)
