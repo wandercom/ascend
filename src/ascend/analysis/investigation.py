@@ -350,6 +350,13 @@ _AUDIT_TIMESTAMP = re.compile(
 )
 
 
+def _fraction_unit_seconds(part: str) -> int:
+    """Return the size in seconds of the last unit in a matched clock or offset."""
+    # Ignore the leading date/time separator or sign and any colons.
+    digits = part[1:].replace(":", "")
+    return {2: 3600, 4: 60, 6: 1}[len(digits)]
+
+
 def _audit_instant(text: Optional[str]) -> Optional[Decimal]:
     """Return exact UTC seconds for a flag time or cutoff."""
     if not isinstance(text, str):
@@ -360,6 +367,8 @@ def _audit_instant(text: Optional[str]) -> Optional[Decimal]:
 
     # Leave fractions out of datetime, which truncates them to microseconds.
     day, clock, fraction, offset, offset_fraction = match.groups("")
+    if offset_fraction and _fraction_unit_seconds(offset) != 1:
+        return None  # Fractional offsets require explicit seconds.
     try:
         instant = parse_instant(day + clock + offset)
     except OverflowError:  # Applying the offset can exceed datetime's range.
@@ -373,7 +382,7 @@ def _audit_instant(text: Optional[str]) -> Optional[Decimal]:
     # Unix seconds need at most 12 whole digits for a four-digit year.
     with localcontext(prec=12 + max(len(fraction), len(offset_fraction))):
         if fraction:
-            seconds += Decimal("0." + fraction)
+            seconds += Decimal("0." + fraction) * _fraction_unit_seconds(clock)
         if offset_fraction:
             seconds -= Decimal(offset[0] + "0." + offset_fraction)
         return seconds
