@@ -5,7 +5,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from ascend.worktime import parse_instant
 
@@ -39,11 +39,23 @@ def _original_id(commit: Mapping[str, Any]) -> str:
     return identity
 
 
+def _files(commit: Mapping[str, Any]) -> Any:
+    return commit.get("paths", commit.get("files", commit.get("path")))
+
+
+def _copy_commit(commit: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep an iterator's current record, including mutable file entries."""
+    files = _files(commit)
+    if isinstance(files, Iterable) and not isinstance(files, str):
+        files = [tuple(entry) if isinstance(entry, list) else entry for entry in files]
+    return dict(commit, paths=files)
+
+
 def _file_keys(commit: Mapping[str, Any]) -> Iterable[tuple[str, str]]:
     repo = commit.get("repo")
     if not isinstance(repo, str) or not repo:
         raise ValueError("Expected a non-empty repository name")
-    files = commit.get("paths", commit.get("files", commit.get("path")))
+    files = _files(commit)
     if isinstance(files, str):
         files = [files]
     for entry in files or ():
@@ -54,6 +66,29 @@ def _file_keys(commit: Mapping[str, Any]) -> Iterable[tuple[str, str]]:
         if not isinstance(path, str) or not path:
             raise ValueError("Expected a non-empty repository path")
         yield repo, path
+
+
+def _author_key(value: object) -> str:
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _author_aliases(
+    commits: Iterable[Mapping[str, Any]],
+) -> tuple[set[str], dict[str, str | None]]:
+    """Collect resolved handles and the names that identify a single handle."""
+    handles = set()
+    aliases: dict[str, str | None] = {}
+    for commit in commits:
+        handle = _author_key(commit.get("handle"))
+        if not handle:
+            continue
+        handles.add(handle)
+        # A bare name can also be someone else's handle. Once shared, it
+        # cannot identify either person without an explicit handle.
+        for label in (handle, _author_key(commit.get("author"))):
+            if label and aliases.setdefault(label, handle) != handle:
+                aliases[label] = None
+    return handles, aliases
 
 
 def commit_rework_rate(
@@ -71,9 +106,11 @@ def commit_rework_rate(
     and a boolean ``is_fix``. Times can be datetimes, ISO strings or Unix
     seconds. Offset-free times are UTC.
 
-    A resolved handle takes precedence over the author name. Compare authors
-    case-insensitively and ignore unidentified authors. A fix must touch the
-    same repo and path strictly later and within 14 elapsed days.
+    Match authors case-insensitively. Prefer an exact handle for the requested
+    author and any resolved handle on a commit. Otherwise, use a display name
+    as an alias when the supplied history links it to just one handle. Ignore
+    missing or ambiguous names. A fix must touch the same repo and path
+    strictly later and within 14 elapsed days.
 
     ``history_through`` is the last instant of continuous coverage, inclusive.
     The numerator counts distinct originals with an observed repair, even
@@ -82,16 +119,22 @@ def commit_rework_rate(
     """
     start, end = _utc(period_start), _utc(period_end)
     through = _utc(history_through) if history_through is not None else None
-    author = author.strip().lower()
+    # A later commit in the input can resolve an earlier display name.
+    if not isinstance(commits, Sequence):
+        commits = [_copy_commit(commit) for commit in commits]
+    handles, aliases = _author_aliases(commits)
+    author = _author_key(author)
+    target = author if author in handles else aliases.get(author, author)
     originals: dict[str, tuple[datetime, set[tuple[str, str]]]] = {}
     fixes: dict[tuple[str, str], list[datetime]] = defaultdict(list)
 
     for commit in commits:
-        handle = (commit.get("handle") or commit.get("author") or "").strip().lower()
-        if not handle:
+        name = _author_key(commit.get("author"))
+        owner = _author_key(commit.get("handle")) or aliases.get(name, name)
+        if not owner:
             continue
         timestamp = commit.get("at", commit.get("ts"))
-        if handle == author:
+        if owner == target:
             at = _utc(timestamp)
             if not start <= at < end:
                 continue

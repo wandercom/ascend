@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import inspect
 import re
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 
 import pytest
 
+from ascend.analysis.commit_rework import commit_rework_rate
 from ascend.sync_windows import Window
 
 from .sync_watermark_support import HOUR
@@ -33,24 +34,48 @@ def _commit(
 
 
 def test_public_rework_helper() -> None:
-    from ascend.analysis import commit_rework
+    # A one-shot history can supply the name-to-handle link after the fix.
+    original = _commit(1, "Miri Lane", instant(2), "wing.py")
+    original["handle"] = " M-Lane "
+    repair = _commit(2, " miri LANE ", instant(3), "wing.py", is_fix=True)
+    result = commit_rework_rate(
+        iter([repair, original]), " MIRI Lane ", PERIOD.since, PERIOD.until, instant(21),
+    )
+    _assert_rate(result, 0, 2, 0)
 
-    helpers = [
-        fn
-        for name, fn in inspect.getmembers(commit_rework, inspect.isfunction)
-        if not name.startswith("_")
-        and fn.__module__ == commit_rework.__name__
-        and len(inspect.signature(fn).parameters) >= 3
-    ]
-    assert len(helpers) == 1, helpers
-    assert helpers[0] is commit_rework.commit_rework_rate
+
+def test_history_can_reuse_a_record_between_yields() -> None:
+    def history() -> Iterator[dict]:
+        record = _commit(1, "Miri Lane", instant(2), "wing.py")
+        record["handle"] = "m-lane"
+        yield record
+        record.clear()
+        record.update(_commit(2, "Orin", instant(7), "wing.py", is_fix=True))
+        yield record
+
+    result = commit_rework_rate(history(), "m-lane", PERIOD.since, PERIOD.until, instant(21))
+    _assert_rate(result, 1, 1, 100)
+
+
+def test_history_can_reuse_a_file_list_between_yields() -> None:
+    def history() -> Iterator[dict]:
+        files = [["wing.py", 1, 0]]
+        original = _commit(1, "Miri Lane", instant(2))
+        original["handle"] = "m-lane"
+        original["paths"] = files
+        yield original
+        files[0][0] = "tail.py"
+        repair = _commit(2, "Orin", instant(7), is_fix=True)
+        repair["paths"] = files
+        yield repair
+
+    result = commit_rework_rate(history(), "m-lane", PERIOD.since, PERIOD.until, instant(21))
+    _assert_rate(result, 0, 1, 0)
 
 
 def _measure(
     author: str, commits: list[dict], through: datetime | None = instant(21),
 ) -> dict:
-    from ascend.analysis.commit_rework import commit_rework_rate
-
     result = commit_rework_rate(
         commits=commits,
         author=author,
@@ -134,6 +159,52 @@ def test_change_does_not_qualify_as_a_repair(change: dict) -> None:
     _assert_rate(_measure("Miri", [original, change]), 0, 1, 0)
 
 
+@pytest.mark.parametrize("fixer,repaired,rate", [
+    pytest.param("Miri Lane", 0, 0, id="self"),
+    pytest.param("Orin", 1, 100, id="other"),
+])
+def test_repair_by_display_name_after_a_resolved_original(
+    fixer: str, repaired: int, rate: int,
+) -> None:
+    original = _commit(1, "Miri Lane", instant(2), "wing.py")
+    original["handle"] = "m-lane"
+    repair = _commit(2, fixer, instant(7), "wing.py", is_fix=True)
+    _assert_rate(_measure("m-lane", [original, repair]), repaired, 1, rate)
+
+
+@pytest.mark.parametrize("handle", [None, "", "  "])
+def test_a_later_handle_identifies_the_name_only_original(handle: str | None) -> None:
+    original = _commit(1, "Miri Lane", instant(2), "wing.py")
+    original["handle"] = handle
+    repair = _commit(2, " MIRI lane ", instant(7), "wing.py", is_fix=True)
+    repair["handle"] = "m-lane"
+    _assert_rate(_measure(" M-LANE ", [original, repair]), 0, 1, 0)
+
+
+@pytest.mark.parametrize("name", ["Miri Lane", " M-LANE "])
+def test_distinct_handles_take_precedence_over_a_matching_name(name: str) -> None:
+    original = _commit(1, "Miri Lane", instant(2), "wing.py")
+    original["handle"] = "m-lane"
+    repair = _commit(2, name, instant(7), "wing.py", is_fix=True)
+    repair["handle"] = "other-lane"
+    _assert_rate(_measure("m-lane", [original, repair]), 1, 1, 100)
+
+
+@pytest.mark.parametrize("name,other_handle", [
+    ("Miri Lane", "other-lane"),
+    ("Miri", "miri"),
+])
+def test_a_shared_display_name_cannot_identify_a_fixer(name: str, other_handle: str) -> None:
+    original = _commit(1, name, instant(2), "wing.py")
+    original["handle"] = "m-lane"
+    other = _commit(2, name.upper(), instant(3), "tail.py")
+    other["handle"] = other_handle
+    repair = _commit(3, name, instant(7), "wing.py", is_fix=True)
+    for commits in ([original, other, repair], [repair, other, original]):
+        _assert_rate(_measure("m-lane", commits), 0, 1, 0)
+        _assert_rate(_measure(other_handle, commits), 0, 1, 0)
+
+
 @pytest.fixture
 def late_repair() -> list[dict]:
     return [
@@ -152,7 +223,9 @@ def test_follow_up_continues_past_the_period_end(late_repair: list[dict]) -> Non
 def test_observed_repair_does_not_close_a_follow_up_gap(
     late_repair: list[dict], through: datetime | None,
 ) -> None:
-    _assert_follow_up_gap(_measure("Miri", late_repair, through=through), 1)
+    result = _measure("Miri", late_repair, through=through)
+    _assert_follow_up_gap(result, 1)
+    assert result["numerator"] == 1
 
 
 def test_one_incomplete_original_defers_the_entire_rate() -> None:
