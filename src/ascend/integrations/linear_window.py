@@ -12,6 +12,7 @@ into a zero.
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -20,6 +21,13 @@ from pydantic import BaseModel
 from ascend.integrations import linear
 from ascend.sync_windows import Window
 from ascend.worktime import parse_instant
+
+# fromisoformat assumes midnight for a bare calendar or week date and can
+# mistake an offset (including Z expanded to +00:00) for the time of day.
+_DATE_WITHOUT_TIME = re.compile(
+    r"(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{4}-?W\d{2}(?:-?\d)?)"
+    r"Z?(?:[+\u2212-][\d:.,]+)?"
+)
 
 _HISTORY_QUERY = """
 query($teamId: ID!, $assignee: String!, $after: DateTimeOrDuration!, $first: Int!, $cursor: String) {
@@ -114,6 +122,8 @@ def _issue_label(issue: dict[str, Any], position: int) -> str:
 
 
 def _issue_time(value: Any) -> Optional[datetime]:
+    if isinstance(value, str) and _DATE_WITHOUT_TIME.fullmatch(value.strip()):
+        return None
     try:
         return parse_instant(value)
     except OverflowError:  # Applying the UTC offset can exceed datetime's range.

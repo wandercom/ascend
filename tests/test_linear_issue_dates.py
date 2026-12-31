@@ -85,6 +85,30 @@ def test_blank_completion_is_not_a_missing_completion() -> None:
     assert_reason(result.reason, "FN-17", "completedAt")
 
 
+@pytest.mark.parametrize("date", [
+    "2030-03-01", " 20300301 ", "2030-W09-5",
+    "2030-03-01Z", "2030-03-01+05:30", "2030-03-01-05:00", "2030-W09-0500",
+    "2030-03-01\u221205:00",
+])
+def test_date_only_update_fails_the_read(date: str) -> None:
+    result = read(fern_issue(19, "In Progress", updatedAt=date))
+    assert result.status == "failed"
+    assert_reason(result.reason, "FN-19", "updatedAt")
+
+
+@pytest.mark.parametrize("midnight", [
+    "2030-03-01T00:00:00Z", "2030-03-01 00:00:00", "20300301t000000",
+    "2030-02-28T19:00:00-05:00", " 2030-W09-5T00:00:00.000+00:00 ", "2030-03-01-00:00:00Z",
+])
+def test_explicit_midnight_counts_before_the_window_start(midnight: str) -> None:
+    result = read(fern_issue(20, completedAt=midnight))
+    assert result.status == "complete"
+    before = Window(since=START.replace(hour=0), until=START)
+    after = Window(since=START, until=NOON)
+    assert slice_metrics(result, "quillbot", before)["issues_completed"] == 1
+    assert slice_metrics(result, "quillbot", after)["issues_completed"] == 0
+
+
 @pytest.mark.parametrize("present", [False, True], ids=["absent", "null"])
 def test_legacy_completion_uses_the_update_time(present: bool) -> None:
     legacy = fern_issue(18, completedAt=None)
@@ -128,6 +152,11 @@ def failed_sync(conn: sqlite3.Connection, bad: dict, field: str, end: datetime) 
 def test_blank_update_holds_both_watermarks(conn: sqlite3.Connection) -> None:
     bad = fern_issue(13, "In Progress", updatedAt="")
     failed_sync(conn, bad, "updatedAt", NOON)
+
+
+def test_date_only_completion_holds_both_watermarks(conn: sqlite3.Connection) -> None:
+    bad = fern_issue(21, completedAt="2030-03-01")
+    failed_sync(conn, bad, "completedAt", NOON)
 
 
 def test_numeric_completion_fails_two_day_backfill(
