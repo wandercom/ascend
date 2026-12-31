@@ -25,7 +25,8 @@ from ascend.sync_windows import Window, WindowRequest, plan_window, read_request
 from ascend.worktime import iso_utc, parse_instant, workspace_zone
 
 _ROSTER_SQL = (
-    "SELECT id, name, github, email, personal_email FROM members WHERE status = 'active'"
+    "SELECT id, name, github, email, personal_email FROM members "
+    "WHERE LOWER(TRIM(status)) IN ('active', 'pip', 'needs_attention')"
 )
 
 
