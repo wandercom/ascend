@@ -7,6 +7,52 @@ from typing import Any, Optional
 
 from ascend.integrations import linear, linear_window
 
+_HISTORY_QUERY = """
+query($teamId: ID!, $assignee: String!, $after: DateTimeOrDuration!, $first: Int!, $cursor: String) {
+  issues(
+    filter: {
+      team: { id: { eq: $teamId } }
+      assignee: { name: { containsIgnoreCase: $assignee } }
+      updatedAt: { gte: $after }
+    }
+    first: $first
+    after: $cursor
+    orderBy: updatedAt
+  ) {
+    nodes {
+      id
+      identifier
+      assignee { name displayName }
+      history(first: $first) {
+        nodes {
+          createdAt
+          fromState { name type }
+          toState { name type }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
+
+_ISSUE_HISTORY_QUERY = """
+query($issueId: String!, $first: Int!, $cursor: String!) {
+  issue(id: $issueId) {
+    id
+    history(first: $first, after: $cursor) {
+      nodes {
+        createdAt
+        fromState { name type }
+        toState { name type }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
 
 def read_linear_for_sync(
     api_key: str, team_ids: list[str], member_names: list[str], since: datetime,
@@ -45,7 +91,7 @@ def _read_reopens(
         }
         if cursor is not None:
             variables["cursor"] = cursor
-        result = linear._graphql(api_key, linear_window._HISTORY_QUERY, variables)
+        result = linear._graphql(api_key, _HISTORY_QUERY, variables)
         data = result.get("issues") if isinstance(result, dict) else None
         if not isinstance(data, dict):
             return "missing or invalid issues response"
@@ -55,28 +101,77 @@ def _read_reopens(
         for issue in nodes:
             if not isinstance(issue, dict) or not linear._assignee_matches(issue, member_lower):
                 continue
-            key = issue.get("id") or issue.get("identifier") or id(issue)
-            for node in (issue.get("history") or {}).get("nodes") or []:
-                at = linear_window._reopened_at(node)
-                if at is not None:
-                    found.add((key, at))
+            problem = _read_issue_history(api_key, issue, found)
+            if problem:
+                label = issue.get("identifier") or issue.get("id") or "unknown"
+                return f"issue {label}: {problem}"
 
-        page = data.get("pageInfo")
-        if not isinstance(page, dict):
-            return "missing or invalid pageInfo"
-        has_next = page.get("hasNextPage")
-        if has_next is False:
+        cursor, problem = _next_cursor(data.get("pageInfo"), seen_cursors)
+        if cursor is None:
+            return problem
+
+
+def _read_issue_history(
+    api_key: str, issue: dict[str, Any], found: set[tuple[Any, datetime]],
+) -> Optional[str]:
+    """Finish one issue's history before advancing the enclosing issue list."""
+    issue_id = issue.get("id")
+    key = issue_id or issue.get("identifier") or id(issue)
+    history = issue.get("history") or {}
+    seen_cursors: set[str] = set()
+    while True:
+        if not isinstance(history, dict):
+            return "missing or invalid history response"
+        nodes = history.get("nodes")
+        # Only the initial, unpaginated reply may omit history pageInfo.
+        cursor: Optional[str] = None
+        if seen_cursors or "pageInfo" in history:
+            if not isinstance(nodes, list):
+                return "missing or invalid history nodes"
+            cursor, problem = _next_cursor(history.get("pageInfo"), seen_cursors)
+            if problem:
+                return problem
+        if cursor is not None and (not isinstance(issue_id, str) or not issue_id.strip()):
+            return "missing or invalid issue ID"
+        for node in nodes or []:
+            at = linear_window._reopened_at(node)
+            if at is not None:
+                found.add((key, at))
+        if cursor is None:
             return None
-        if has_next is not True:
-            return "missing or invalid hasNextPage"
-        next_cursor = page.get("endCursor")
-        if next_cursor is None:
-            return "missing endCursor"
-        if not isinstance(next_cursor, str):
-            return "invalid endCursor (expected a string)"
-        if not next_cursor.strip():
-            return "blank endCursor"
-        if next_cursor in seen_cursors:
-            return "repeated endCursor"
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
+
+        variables = {"issueId": issue_id, "first": 50, "cursor": cursor}
+        try:
+            result = linear._graphql(api_key, _ISSUE_HISTORY_QUERY, variables)
+        except Exception as exc:
+            return f"could not fetch history page ({type(exc).__name__})"
+        data = result.get("issue") if isinstance(result, dict) else None
+        if not isinstance(data, dict):
+            return "missing or invalid issue response"
+        if data.get("id", issue_id) != issue_id:
+            return "history returned for a different issue"
+        history = data.get("history")
+
+
+def _next_cursor(
+    page: Any, seen_cursors: set[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Return (cursor, problem). Only an explicit last page has neither."""
+    if not isinstance(page, dict):
+        return None, "missing or invalid pageInfo"
+    has_next = page.get("hasNextPage")
+    if has_next is False:
+        return None, None
+    if has_next is not True:
+        return None, "missing or invalid hasNextPage"
+    next_cursor = page.get("endCursor")
+    if next_cursor is None:
+        return None, "missing endCursor"
+    if not isinstance(next_cursor, str):
+        return None, "invalid endCursor (expected a string)"
+    if not next_cursor.strip():
+        return None, "blank endCursor"
+    if next_cursor in seen_cursors:
+        return None, "repeated endCursor"
+    seen_cursors.add(next_cursor)
+    return next_cursor, None
