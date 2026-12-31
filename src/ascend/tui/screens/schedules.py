@@ -33,6 +33,9 @@ class SchedulesPanel(Vertical):
         table.cursor_type = "row"
         self.refresh_data()
 
+    def on_show(self) -> None:
+        self.query_one("#schedules-table", DataTable).focus()
+
     def refresh_data(self) -> None:
         from ascend.config import DB_PATH
         from ascend.db import get_connection
@@ -155,11 +158,25 @@ class SchedulesPanel(Vertical):
             from ascend.cli import main as ascend_main
             from ascend.scheduler import compute_next_run
 
-            argv = shlex.split(row["command"])
             try:
-                ascend_main(argv)
-            except SystemExit:
-                pass
+                argv = shlex.split(row["command"])
+                if argv and argv[0] == "ascend":
+                    argv = argv[1:]
+                if not argv or not argv[0].strip():
+                    raise ValueError("Empty command")
+                code = ascend_main(argv)
+            except SystemExit as exc:
+                # sys.exit treats a non-integer message as status 1.
+                code = exc.code if exc.code is None or isinstance(exc.code, int) else 1
+            except Exception as exc:
+                self.app.notify(f"Schedule '{name}' failed: {exc}", severity="error")
+                return
+
+            if code not in (None, 0):
+                self.app.notify(
+                    f"Schedule '{name}' failed (exit code {code})", severity="error",
+                )
+                return
 
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             next_run = compute_next_run(row["cron_expr"])
