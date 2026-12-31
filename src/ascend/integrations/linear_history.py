@@ -86,6 +86,9 @@ def _read_reopens(
 ) -> Optional[str]:
     """Collect transitions for one history, returning a reason if it is incomplete."""
     member_name = member_name.strip()
+    if not member_name:
+        return None
+
     cursor: Optional[str] = None
     seen_cursors: set[str] = set()
     while True:

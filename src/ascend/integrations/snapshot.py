@@ -103,12 +103,15 @@ def _read_snapshot_reopens(
     from ascend.integrations import linear, linear_window
     from ascend.integrations.completed_work import _key
 
+    member_name = member_name.strip()
+    if not member_name:
+        return True
+
     # Keep the window reader's filters and transition fields, requesting both cursors.
     query = linear_window._HISTORY_QUERY.replace(
         "history {", "history(first: $first) { pageInfo { hasNextPage endCursor }", 1,
     )
     after = window.since.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    member_name = member_name.strip()
 
     def issues(cursor: Optional[str] = None) -> Any:
         variables: dict[str, Any] = {

@@ -406,15 +406,16 @@ def fetch_stale_priority_issues(
 def _assignee_matches(issue: dict[str, Any], member_name: str) -> bool:
     """Require a nonblank, whole-name match on either assignee field.
 
-    History queries use containsIgnoreCase to allow surrounding whitespace.
+    Use the same lowercase comparison as the history search. Full case
+    folding would also merge distinct spellings such as ß and ss.
     """
-    member = member_name.strip().casefold()
+    member = member_name.strip().lower()
     assignee = issue.get("assignee")
     if not member or not isinstance(assignee, Mapping):
         return False
     for field in ("name", "displayName"):
         value = assignee.get(field)
-        if isinstance(value, str) and value.strip().casefold() == member:
+        if isinstance(value, str) and value.strip().lower() == member:
             return True
     return False
 
@@ -513,6 +514,9 @@ def count_reopened(
     error this returns 0 and never raises.
     """
     member_name = member_name.strip()
+    if not member_name:
+        return 0
+
     count = 0
     cursor = None
 
