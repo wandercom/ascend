@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from ascend.config import AscendConfig
+from ascend.sync_windows import Window
 
 
 # Visible-activity index weights.
@@ -30,6 +32,115 @@ _WEIGHTS = {
     "coauthored_commits": 1,
 }
 _MAX_SCORE = 100.0
+
+
+_MORE_HISTORY_QUERY = """
+query($issueId: String!, $cursor: String!) {
+  issue(id: $issueId) {
+    history(first: 50, after: $cursor) {
+      nodes {
+        createdAt
+        fromState { name type }
+        toState { name type }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+
+def _history_nodes(
+    page: Any, fetch_next: Callable[[str], Any], team_id: str,
+) -> Iterator[Any]:
+    """Yield each readable page before reporting any failure to advance."""
+    seen: set[str] = set()
+    while isinstance(page, dict) and isinstance(page.get("nodes"), list):
+        yield from page["nodes"]
+        info = page.get("pageInfo")
+        if not isinstance(info, dict):
+            break
+        if info.get("hasNextPage") is False:
+            return
+        cursor = info.get("endCursor")
+        if (
+            info.get("hasNextPage") is not True or not isinstance(cursor, str)
+            or not cursor.strip() or cursor in seen
+        ):
+            break
+        seen.add(cursor)
+        page = fetch_next(cursor)
+    raise ValueError(f"history read failed for {team_id}")
+
+
+def _issue_history(
+    api_key: str, team_id: str, issue_id: str | int | None, history: dict[str, Any],
+) -> Iterator[Any]:
+    """Read the embedded history and use this issue's cursor for later pages."""
+    from ascend.integrations import linear
+
+    # Older one-page reads have only the embedded nodes.
+    if "pageInfo" not in history:
+        return iter(history.get("nodes") or [])
+
+    def more_history(cursor: str) -> Any:
+        if issue_id is None:
+            return None
+        data = linear._graphql(api_key, _MORE_HISTORY_QUERY, {
+            "issueId": str(issue_id), "cursor": cursor,
+        })
+        item = data.get("issue") if isinstance(data, dict) else None
+        return item.get("history") if isinstance(item, dict) else None
+
+    return _history_nodes(history, more_history, team_id)
+
+
+def _read_snapshot_reopens(
+    api_key: str, team_id: str, member_name: str, window: Window,
+    found: set[tuple[object, datetime]],
+) -> bool:
+    """Follow the issue list and each matching issue's own history independently."""
+    from ascend.integrations import linear, linear_window
+    from ascend.integrations.completed_work import _key
+
+    # Keep the window reader's filters and transition fields, requesting both cursors.
+    query = linear_window._HISTORY_QUERY.replace(
+        "history {", "history(first: $first) { pageInfo { hasNextPage endCursor }", 1,
+    )
+    after = window.since.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def issues(cursor: Optional[str] = None) -> Any:
+        variables: dict[str, Any] = {
+            "teamId": team_id, "assignee": member_name, "after": after, "first": 50,
+        }
+        if cursor is not None:
+            variables["cursor"] = cursor
+        data = linear._graphql(api_key, query, variables)
+        return data.get("issues") if isinstance(data, dict) else None
+
+    complete = True
+    member_lower = member_name.lower()
+    for issue in _history_nodes(issues(), issues, team_id):
+        if not isinstance(issue, dict) or not linear._assignee_matches(issue, member_lower):
+            continue
+        # As for completed work, IDs and legacy identifiers are separate namespaces.
+        issue_id = _key(issue.get("id"))
+        if issue_id is not None:
+            key: object = ("id", issue_id)
+        else:
+            issue_id = _key(issue.get("identifier"))
+            key = ("identifier", issue_id) if issue_id is not None else object()
+
+        history = issue.get("history") or {}
+        try:
+            for node in _issue_history(api_key, team_id, issue_id, history):
+                at = linear_window._reopened_at(node)
+                if at is not None and window.contains(at):
+                    found.add((key, at))
+        except Exception:
+            # An unreadable continuation must not hide other issues on the same page.
+            complete = False
+    return complete
 
 
 def take_snapshot(
@@ -211,11 +322,9 @@ def take_snapshot(
             # The Linear query serializes the lower bound with a UTC suffix.
             linear_since = since.astimezone(timezone.utc) if since.tzinfo else since
             # Keep each (issue, time) once across teams, including pages read before a failure.
-            reopens: set[tuple[Any, datetime]] = set()
+            reopens: set[tuple[object, datetime]] = set()
             reopen_window = None
             if until is not None:
-                from ascend.sync_windows import Window
-
                 # As with completions, naive bounds represent UTC.
                 reopen_window = Window(
                     since=linear_since.replace(tzinfo=timezone.utc),
@@ -240,16 +349,14 @@ def take_snapshot(
                             linear_api_key, team_id, member_name, since
                         )
                     elif not reopen_window.empty:
-                        from ascend.integrations.linear_window import _read_reopens
-
-                        if not _read_reopens(
-                            linear_api_key, team_id, member_name, reopen_window.since, reopens,
+                        if not _read_snapshot_reopens(
+                            linear_api_key, team_id, member_name, reopen_window, reopens,
                         ):
                             errors.append(f"linear reopened: history read failed for {team_id}")
                 except Exception as e:
                     errors.append(f"linear reopened: {e}")
             if reopen_window is not None:
-                metrics["reopened"] = sum(1 for _, at in reopens if reopen_window.contains(at))
+                metrics["reopened"] = len(reopens)
             if team_receipts and all(receipt is True for receipt in team_receipts):
                 availability["linear"] = "observed"
             elif any(receipt is False for receipt in team_receipts):

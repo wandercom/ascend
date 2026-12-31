@@ -90,6 +90,24 @@ def test_distinct_issues_reopened_at_the_same_time_both_count(stored_metrics) ->
     assert metrics["reopened"] == 2
 
 
+@pytest.mark.parametrize(
+    "first, second, expected",
+    [
+        ({"id": " "}, {"id": " "}, 2),
+        ({"id": None, "identifier": " "}, {"id": None, "identifier": " "}, 2),
+        ({"id": "ORB-2"}, {"id": None}, 2),
+        ({"id": 0}, {"id": 0}, 1),
+    ],
+    ids=["blank-ids", "anonymous", "id-vs-identifier", "zero-id"],
+)
+def test_legacy_issue_keys_at_the_same_time(stored_metrics, first, second, expected) -> None:
+    metrics = stored_metrics(
+        Reed=[dict(_reopened(1, NOON), **first)],
+        Moss=[dict(_reopened(2, NOON), **second)],
+    )
+    assert metrics["reopened"] == expected
+
+
 def test_one_issue_reopened_twice_counts_both_transitions(stored_metrics) -> None:
     twice = _reopened(
         1, START + 9 * HOUR,
@@ -98,6 +116,64 @@ def test_one_issue_reopened_twice_counts_both_transitions(stored_metrics) -> Non
     )
     metrics = stored_metrics(Reed=[twice])
     assert metrics["reopened"] == 2
+
+
+@pytest.mark.parametrize("newer_edits", [0, 50], ids=["first-page", "second-page"])
+def test_reopening_behind_newer_edits(stored_snapshot, monkeypatch, newer_edits) -> None:
+    item = _reopened(1, NOON)
+    item["updatedAt"] = (NOON + newer_edits * HOUR).isoformat()
+    edits = [
+        {"createdAt": (NOON + n * HOUR).isoformat(), "fromState": None, "toState": None}
+        for n in range(newer_edits, 0, -1)
+    ]
+    events = [*edits, *item.pop("history")["nodes"]]
+    requests = []
+
+    def fetch(key, query, variables):
+        if "history" not in query:
+            return _recent_page([item], variables)
+        if "teamId" in variables:
+            history = page(events[:50], "older" if len(events) > 50 else None)["issues"]
+            if query.count("pageInfo") < 2:  # The nested cursor was not requested.
+                del history["pageInfo"]
+            return page([dict(item, history=history)])
+        requests.append((variables["issueId"], variables["cursor"]))
+        assert "after:$cursor" in "".join(query.split())
+        return {"issue": {"history": page(events[50:])["issues"]}}
+
+    monkeypatch.setattr(linear, "_graphql", fetch)
+    result, metrics = stored_snapshot(["Reed"])
+    assert result["errors"] == []
+    assert result["metrics"]["reopened"] == metrics["reopened"] == 1
+    assert requests == ([(item["id"], "older")] if newer_edits else [])
+
+
+def test_issue_list_and_each_history_have_independent_cursors(stored_snapshot, monkeypatch) -> None:
+    first, second = _reopened(1, NOON), _reopened(2, NOON)
+    for item in (first, second):
+        item["history"] = page([transition(NOON)], "next")["issues"]
+    other = dict(first, id="other", assignee={"name": "someone else"})
+    completed = transition(START + HOUR, "started", "completed")
+    issues = {None: page([first, other], "next"), "next": page([second])}
+    histories = {
+        (first["id"], "next"): page([completed], "older"),
+        (first["id"], "older"): page([transition(START)]),
+        (second["id"], "next"): page([completed, transition(START - HOUR)]),
+    }
+
+    def fetch(key, query, variables):
+        if "history" not in query:
+            return _recent_page([first, second], variables)
+        if "teamId" in variables:
+            return issues.pop(variables.get("cursor"))
+        reply = histories.pop((variables["issueId"], variables["cursor"]))
+        return {"issue": {"history": reply["issues"]}}
+
+    monkeypatch.setattr(linear, "_graphql", fetch)
+    result, metrics = stored_snapshot(["Reed"])
+    assert result["errors"] == []
+    assert result["metrics"]["reopened"] == metrics["reopened"] == 3
+    assert not issues and not histories
 
 
 def test_reopening_after_local_day_is_excluded(stored_metrics) -> None:
@@ -133,8 +209,58 @@ def test_history_failure_preserves_completed_work(stored_snapshot, monkeypatch, 
         return _recent_page([issue(1, NOON, "Done", "bug")], variables)
 
     monkeypatch.setattr(linear, "_graphql", fetch)
-    _, metrics = stored_snapshot(["Reed"])
+    result, metrics = stored_snapshot(["Reed"])
+    assert result["errors"] == [
+        "linear reopened: history read failed" + (" for Reed" if failure == "missing" else "")
+    ]
+    assert result["metrics"]["reopened"] == metrics["reopened"] == 0
     assert (metrics["issues_completed"], metrics["bug_share"]) == (1, 1.0)
+
+
+@pytest.mark.parametrize("connection", ["issues", "history"])
+def test_later_page_failure_keeps_earlier_reopening(
+    stored_snapshot, monkeypatch, connection,
+) -> None:
+    item = _reopened(1, NOON)
+    if connection == "history":
+        item["history"] = page([transition(NOON)], "older")["issues"]
+
+    def fetch(key, query, variables):
+        if "history" not in query:
+            return _recent_page([issue(2, NOON, "Done", "bug")], variables)
+        if "cursor" in variables:
+            return None
+        return page([item], "next" if connection == "issues" else None)
+
+    monkeypatch.setattr(linear, "_graphql", fetch)
+    result, metrics = stored_snapshot(["Reed"])
+    assert result["errors"] == ["linear reopened: history read failed for Reed"]
+    assert result["metrics"]["reopened"] == metrics["reopened"] == 1
+    assert (metrics["issues_completed"], metrics["bug_share"]) == (1, 1.0)
+
+
+@pytest.mark.parametrize("cursor", [None, "", "  ", 1, "older"])
+def test_broken_history_cursor_keeps_sibling_issue(stored_snapshot, monkeypatch, cursor) -> None:
+    first, second = _reopened(1, NOON), _reopened(2, NOON)
+    first["history"] = page([transition(NOON)], "older")["issues"]
+    requests = []
+
+    def fetch(key, query, variables):
+        if "history" not in query:
+            return _recent_page([first, second], variables)
+        if "teamId" in variables:
+            return page([first, second])
+        requests.append(variables["cursor"])
+        if len(requests) > 1:
+            return None
+        info = {"hasNextPage": True, "endCursor": cursor}
+        return {"issue": {"history": {"nodes": [], "pageInfo": info}}}
+
+    monkeypatch.setattr(linear, "_graphql", fetch)
+    result, metrics = stored_snapshot(["Reed"])
+    assert result["errors"] == ["linear reopened: history read failed for Reed"]
+    assert result["metrics"]["reopened"] == metrics["reopened"] == 2
+    assert requests == ["older"]
 
 
 @pytest.mark.parametrize(
