@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager, closing
 from unittest.mock import patch
 
 import pytest
+from rich.console import Group
+from rich.text import Text
 from textual.widgets import DataTable, Input, Markdown, Static
 
 from ascend.db import init_db
@@ -43,7 +45,30 @@ def _assert_highlight(table, row, label):
     assert table.get_row_at(row)[0] == label
 
 
+@pytest.fixture(params=["markup", "rich"])
+def card_rendering(request, monkeypatch):
+    if request.param == "rich":
+        # A Rich group exercises Textual 1.0's RichVisual path on newer releases.
+        update = Static.update
+
+        def update_field(widget, content="", **kwargs):
+            if widget.id in {"card-name", "card-title"} and isinstance(content, str):
+                content = Group(Text.from_markup(content))
+            return update(widget, content, **kwargs)
+
+        monkeypatch.setattr(Static, "update", update_field)
+
+
+def _card_text(widget):
+    lines = []
+    for y in range(widget.size.height):
+        line = "".join(segment.text for segment in widget.render_line(y))
+        lines.append(line.rstrip(" "))
+    return "\n".join(lines)
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("card_rendering")
 @pytest.mark.parametrize("key, start", [("j", 0), ("k", 2)])
 async def test_roster_navigation_updates_member_card(navigation_db, key, start):
     async with _table_screen(navigation_db, "2", "#roster-table") as (pilot, table):
@@ -54,14 +79,15 @@ async def test_roster_navigation_updates_member_card(navigation_db, key, start):
         _assert_highlight(table, start, names[start])
         name = pilot.app.query_one("#card-name", Static)
         title = pilot.app.query_one("#card-title", Static)
-        assert str(name.render()) == names[start]
+        assert name.display and name.visible
+        assert _card_text(name) == names[start]
 
         await pilot.press(key)
         _assert_highlight(table, 1, "Boro")
         assert name.display and name.visible
-        assert str(name.render()) == "Boro"
+        assert _card_text(name) == "Boro"
         assert title.display and title.visible
-        assert "Engineer" in str(title.render())
+        assert "Engineer" in _card_text(title)
 
 
 @pytest.fixture
@@ -130,6 +156,7 @@ async def test_schedules_j_moves_without_running_or_toggling(navigation_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("card_rendering")
 async def test_roster_filter_keeps_jk_when_table_navigation_resumes(navigation_db):
     navigation_db.executemany(
         "INSERT INTO members (name) VALUES (?)", [("Jkaro",), ("Jkeli",), ("Juno",)]
@@ -154,7 +181,9 @@ async def test_roster_filter_keeps_jk_when_table_navigation_resumes(navigation_d
         _assert_highlight(table, 0, "Jkaro")
         await pilot.press("j")
         _assert_highlight(table, 1, "Jkeli")
-        assert str(pilot.app.query_one("#card-name", Static).render()) == "Jkeli"
+        name = pilot.app.query_one("#card-name", Static)
+        assert name.display and name.visible
+        assert _card_text(name) == "Jkeli"
         assert search.value == "jk"
 
 
