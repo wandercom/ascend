@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 SCHEMA_VERSION = 4
@@ -216,11 +217,15 @@ def get_connection(db_path: Path) -> sqlite3.Connection:
     the change applies itself on first use by any command.
     """
     conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    from ascend.sync_state import migrate
-    migrate(conn)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        from ascend.sync_state import migrate
+        migrate(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -273,34 +278,41 @@ def check_db(db_path: Path) -> dict:
     if not db_path.exists():
         return {"ok": False, "error": "Database not found"}
 
-    conn = get_connection(db_path)
-    try:
-        row = conn.execute(
-            "SELECT MAX(version) FROM schema_version"
-        ).fetchone()
-        version = row[0] if row and row[0] else 0
-    except sqlite3.OperationalError:
-        return {"ok": False, "error": "Schema not initialized"}
-
     tables = [
         "members", "member_flags", "teams", "team_members",
         "meetings", "meeting_items", "goals",
         "performance_snapshots", "coaching_entries", "schedules",
         "flags", "investigations", "consequential_actions", "sync_watermarks",
     ]
-    counts = {}
+    counts: dict[str, int | None] = {}
     missing = []
-    for table in tables:
+    with closing(get_connection(db_path)) as conn:
+        # Keep the schema and counts on one snapshot even during a concurrent init.
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
         try:
+            row = conn.execute(
+                "SELECT MAX(version) FROM schema_version"
+            ).fetchone()
+            version = row[0] if row and row[0] else 0
+        except sqlite3.OperationalError:
+            return {"ok": False, "error": "Schema not initialized"}
+
+        # Use the catalog for drift so errors from COUNT propagate unchanged.
+        present = {
+            row[0]
+            for row in conn.execute(
+                "SELECT LOWER(name) FROM sqlite_master WHERE type IN ('table', 'view')"
+            )
+        }
+        for table in tables:
+            if table not in present:
+                counts[table] = None
+                missing.append(table)
+                continue
             row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
             counts[table] = row[0]
-        except sqlite3.OperationalError:
-            # Table absent — DB predates a schema bump and has not been re-initialized.
-            # Report it instead of crashing; `ascend init` applies the pending migration.
-            counts[table] = None
-            missing.append(table)
 
-    conn.close()
     result = {
         "ok": True,
         "version": version,
