@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from contextlib import closing
 
 from ascend import __version__
 
@@ -503,6 +504,23 @@ def _rewrite_args(argv: list[str]) -> list[str]:
     return argv
 
 
+def _resolve_roster_team(team: str) -> int | None:
+    """Try digit-only IDs first, then full names, then SQLite's numeric conversions."""
+    from ascend.commands.roster import _get_conn
+
+    # Normalize decimal digits like roster member lookups, keeping long IDs as text.
+    decimal_id = "".join(str(int(digit)) for digit in team) if team.isdecimal() else None
+    with closing(_get_conn()) as conn:
+        return conn.execute(
+            """SELECT COALESCE(
+                   (SELECT id FROM teams WHERE id = ?),
+                   (SELECT id FROM teams WHERE LOWER(name) = LOWER(?)),
+                   (SELECT id FROM teams WHERE id = ?)
+               )""",
+            (decimal_id, team, team),
+        ).fetchone()[0]
+
+
 def main(argv: list[str] | None = None) -> int | None:
     """CLI entry point.
 
@@ -554,6 +572,13 @@ def _dispatch(argv: list[str] | None = None) -> int | None:
 
     elif args.command == "roster-add":
         from ascend.commands.roster import cmd_roster_add
+        if args.team is not None:
+            team_id = _resolve_roster_team(args.team)
+            if team_id is None:
+                from ascend.commands.team import _render_error
+                _render_error(args, f"team '{args.team}' not found")
+                return 1
+            args.team = team_id
         cmd_roster_add(args)
 
     elif args.command == "roster-edit":
