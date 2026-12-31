@@ -203,9 +203,10 @@ def _get_team_members(conn: sqlite3.Connection, team_name: str) -> tuple[Optiona
     team = dict(team_row)
     members = [dict(r) for r in conn.execute(
         """SELECT m.* FROM members m
-           JOIN team_members tm ON tm.member_id = m.id
-           WHERE tm.team_id = ? AND m.status = 'active'""",
-        (team["id"],),
+           WHERE m.status = 'active'
+             AND (m.team_id = ?
+                  OR m.id IN (SELECT member_id FROM team_members WHERE team_id = ?))""",
+        (team["id"], team["id"]),
     ).fetchall()]
     return team, members
 
