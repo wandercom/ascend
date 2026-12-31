@@ -149,6 +149,7 @@ def detect_outliers(members: list[dict], specs: list[DimensionSpec]) -> list[dic
 
     Returns a list of flag dicts. ABSOLUTELY NO positional/bottom-N ranking is
     performed — the list order is grouping order only and carries no meaning.
+    Flags include the supplied member_id (None if omitted) and a display name.
     Each flag carries candidate explanations (§1.D controls + a genuine-gap
     candidate) so it reads as a question to investigate, not a verdict.
     """
@@ -198,6 +199,7 @@ def detect_outliers(members: list[dict], specs: list[DimensionSpec]) -> list[dic
                 flags.append(
                     {
                         "member": m.get("name"),
+                        "member_id": m.get("member_id"),
                         "dimension": spec.name,
                         "metric_key": spec.metric_key,
                         "value": value,

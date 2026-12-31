@@ -908,12 +908,11 @@ def cmd_coach_outliers(args: argparse.Namespace) -> None:
 
     # Persist each flag as an open hypothesis (§8) so it can be investigated.
     period = f"last_{days}d"
-    name_to_id = {mm["name"]: mm["member_id"] for mm in member_metrics}
     for f in flags:
         try:
             fid = inv.record_flag(
                 conn,
-                member_id=name_to_id.get(f["member"]),
+                member_id=f["member_id"],
                 dimension=f["dimension"], period=period, cohort_key=f.get("cohort_key"),
                 value=f.get("value"), cohort_median=f.get("cohort_median"),
                 cohort_sd=f.get("cohort_sd"), z_score=f.get("z_score"),
@@ -970,8 +969,10 @@ def cmd_coach_outliers(args: argparse.Namespace) -> None:
         parts.append(f"\n## {dim} ({len(by_dim[dim])})")
         for f in by_dim[dim]:
             fid = f.get("flag_id")
+            name = _analysis_name(str(f["member"]))
             parts.append(
-                f"\n**{f['member']}** — value {f['value']:.2f} vs cohort median "
+                f"\n**{name} (ID {f['member_id']})** — "
+                f"value {f['value']:.2f} vs cohort median "
                 f"{f.get('cohort_median', 0):.2f} (z={f.get('z_score', 0):+.1f}, "
                 f"{f.get('severity', 'watch')}; cohort `{f.get('cohort_key')}`, "
                 f"n={f.get('cohort_n')}){f' — flag #{fid}' if fid else ''}"
