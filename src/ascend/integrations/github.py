@@ -299,16 +299,16 @@ def fetch_all_github(
             complete = False
         if rc == 0:
             for c in _parse_commit_records(stdout):
-                h = c["hash"][:8]
+                commit_id = c["hash"]
                 # Match by github handle in author name/email, or by
                 # known email addresses (work + personal) from roster.
                 matched_handle = _match_handle(
                     c["author_name"], c["author_email"], handles, email_to_handle
                 )
-                if matched_handle and h not in seen_hashes[matched_handle]:
-                    seen_hashes[matched_handle].add(h)
+                if matched_handle and commit_id not in seen_hashes[matched_handle]:
+                    seen_hashes[matched_handle].add(commit_id)
                     result[matched_handle]["commits"].append({
-                        "hash": h, "author": c["author_name"],
+                        "hash": commit_id[:8], "author": c["author_name"],
                         "message": c["message"], "date": c["date"],
                         "repo": entry.name,
                     })
@@ -334,8 +334,11 @@ def fetch_all_github(
                 # primary author crediting themselves.
                 for co_name, co_email in _parse_coauthors(c["body"]):
                     co_handle = _match_handle(co_name, co_email, handles, email_to_handle)
-                    if co_handle and co_handle != matched_handle and (co_handle, h) not in seen_coauthor:
-                        seen_coauthor.add((co_handle, h))
+                    if (
+                        co_handle and co_handle != matched_handle
+                        and (co_handle, commit_id) not in seen_coauthor
+                    ):
+                        seen_coauthor.add((co_handle, commit_id))
                         result[co_handle]["coauthored_commits"] += 1
 
         # Fetch PRs once per repo (cached)
