@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sqlite3
-from contextlib import ExitStack
+import sys
+from contextlib import ExitStack, suppress
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -231,19 +233,47 @@ def cmd_meeting_list(args: argparse.Namespace) -> None:
         render_output(format_table(headers, table_rows))
 
 
+def _render_meeting(data: str | dict, *, copy: bool = False) -> None:
+    """Keep the clipboard copy independent of an early pipe close."""
+    stdout = sys.stdout
+    copy_pending = copy
+    if stdout is not None and getattr(stdout, "closed", False) is not True:
+        try:
+            render_output(data, json_mode=isinstance(data, dict), copy=copy)
+            # The copy ran after printing, even if the buffered flush fails.
+            copy_pending = False
+            if stdout is sys.__stdout__:
+                stdout.flush()
+        except BrokenPipeError:
+            # Prevent a retry at shutdown without closing a caller's stream.
+            if stdout is sys.__stdout__:
+                with suppress(BrokenPipeError):
+                    stdout.close()
+
+    if copy_pending:
+        from ascend.output import copy_to_clipboard
+        text = data if isinstance(data, str) else json.dumps(data, indent=2, default=str)
+        copy_to_clipboard(text)
+
+
 def cmd_meeting_show(args: argparse.Namespace) -> None:
     """Show full meeting details."""
     conn = _get_conn()
-    row = conn.execute(
-        """SELECT m.*, mem.name as member_name FROM meetings m
-           LEFT JOIN members mem ON mem.id = m.member_id
-           WHERE m.id = ?""",
-        (args.id,),
-    ).fetchone()
+    try:
+        row = conn.execute(
+            """SELECT m.*, mem.name as member_name FROM meetings m
+               LEFT JOIN members mem ON mem.id = m.member_id
+               WHERE m.id = ?""",
+            (args.id,),
+        ).fetchone()
+    except OverflowError:
+        # argparse accepts integers outside SQLite's signed 64-bit ID range.
+        row = None
 
     if not row:
         conn.close()
-        render_output(f"Error: meeting {args.id} not found")
+        message = f"Error: meeting {args.id} not found"
+        _render_meeting({"error": message} if getattr(args, "json", False) else message)
         return
 
     items = conn.execute(
@@ -257,7 +287,7 @@ def cmd_meeting_show(args: argparse.Namespace) -> None:
     if getattr(args, "json", False):
         data = dict(row)
         data["items"] = [dict(i) for i in items]
-        render_output(data, json_mode=True)
+        _render_meeting(data, copy=getattr(args, "copy", False))
     else:
         lines = [f"## Meeting {row['id']} — {row['date']}\n"]
         if row["member_name"]:
@@ -272,10 +302,8 @@ def cmd_meeting_show(args: argparse.Namespace) -> None:
                 status = "x" if item["status"] == "closed" else " "
                 lines.append(f"- [{status}] **{item['kind']}**: {item['content']}")
         if row["raw_text"]:
-            lines.append(f"\n### Transcript\n\n{row['raw_text'][:2000]}")
-            if len(row["raw_text"]) > 2000:
-                lines.append(f"\n... ({len(row['raw_text'])} chars total)")
-        render_output("\n".join(lines), copy=getattr(args, "copy", False))
+            lines.append(f"\n### Transcript\n\n{row['raw_text']}")
+        _render_meeting("\n".join(lines), copy=getattr(args, "copy", False))
 
 
 def cmd_meeting_search(args: argparse.Namespace) -> None:
