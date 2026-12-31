@@ -234,16 +234,24 @@ def cmd_meeting_list(args: argparse.Namespace) -> None:
 def cmd_meeting_show(args: argparse.Namespace) -> None:
     """Show full meeting details."""
     conn = _get_conn()
-    row = conn.execute(
-        """SELECT m.*, mem.name as member_name FROM meetings m
-           LEFT JOIN members mem ON mem.id = m.member_id
-           WHERE m.id = ?""",
-        (args.id,),
-    ).fetchone()
+    try:
+        row = conn.execute(
+            """SELECT m.*, mem.name as member_name FROM meetings m
+               LEFT JOIN members mem ON mem.id = m.member_id
+               WHERE m.id = ?""",
+            (args.id,),
+        ).fetchone()
+    except OverflowError:
+        # argparse accepts integers outside SQLite's signed 64-bit ID range.
+        row = None
 
     if not row:
         conn.close()
-        render_output(f"Error: meeting {args.id} not found")
+        message = f"Error: meeting {args.id} not found"
+        if getattr(args, "json", False):
+            render_output({"error": message}, json_mode=True)
+        else:
+            render_output(message)
         return
 
     items = conn.execute(
@@ -257,7 +265,7 @@ def cmd_meeting_show(args: argparse.Namespace) -> None:
     if getattr(args, "json", False):
         data = dict(row)
         data["items"] = [dict(i) for i in items]
-        render_output(data, json_mode=True)
+        render_output(data, json_mode=True, copy=getattr(args, "copy", False))
     else:
         lines = [f"## Meeting {row['id']} — {row['date']}\n"]
         if row["member_name"]:
@@ -272,9 +280,7 @@ def cmd_meeting_show(args: argparse.Namespace) -> None:
                 status = "x" if item["status"] == "closed" else " "
                 lines.append(f"- [{status}] **{item['kind']}**: {item['content']}")
         if row["raw_text"]:
-            lines.append(f"\n### Transcript\n\n{row['raw_text'][:2000]}")
-            if len(row["raw_text"]) > 2000:
-                lines.append(f"\n... ({len(row['raw_text'])} chars total)")
+            lines.append(f"\n### Transcript\n\n{row['raw_text']}")
         render_output("\n".join(lines), copy=getattr(args, "copy", False))
 
 
