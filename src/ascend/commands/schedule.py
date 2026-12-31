@@ -16,7 +16,9 @@ from ascend.scheduler import (
     compute_next_run,
     describe_cron,
     remove_plist,
+    schedule_rule,
     schedule_to_cron,
+    should_run_schedule,
     write_plist,
 )
 
@@ -91,6 +93,7 @@ def cmd_schedule_add(args: argparse.Namespace) -> None:
         render_output({"error": str(e)}, json_mode=True)
         return
 
+    cron_expr = schedule_rule(cron_expr)
     next_run = compute_next_run(cron_expr)
 
     conn.execute(
@@ -180,6 +183,9 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
 
     command = row["command"]
     cron_expr = row["cron_expr"]
+    if not should_run_schedule(name, cron_expr, row["enabled"]):
+        conn.close()
+        return
 
     # Execute the command by calling main() with the command args
     import io
@@ -208,12 +214,14 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
     except Exception as e:
         error = str(e)
 
-    # Update last_run and next_run
+    # Save the explicit rule for older schedules too. The name may have
+    # been reused while the command ran, so update only the original row.
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    cron_expr = schedule_rule(cron_expr)
     next_run = compute_next_run(cron_expr)
     conn.execute(
-        "UPDATE schedules SET last_run = ?, next_run = ? WHERE name = ?",
-        (now_str, next_run, name),
+        "UPDATE schedules SET last_run = ?, next_run = ?, cron_expr = ? WHERE id = ?",
+        (now_str, next_run, cron_expr, row["id"]),
     )
     conn.commit()
     conn.close()
@@ -245,10 +253,11 @@ def cmd_schedule_enable(args: argparse.Namespace) -> None:
         render_output({"error": f"schedule '{name}' not found"}, json_mode=True)
         return
 
-    next_run = compute_next_run(row["cron_expr"])
+    cron_expr = schedule_rule(row["cron_expr"])
+    next_run = compute_next_run(cron_expr)
     conn.execute(
-        "UPDATE schedules SET enabled = 1, next_run = ? WHERE name = ?",
-        (next_run, name),
+        "UPDATE schedules SET enabled = 1, next_run = ?, cron_expr = ? WHERE id = ?",
+        (next_run, cron_expr, row["id"]),
     )
     conn.commit()
     conn.close()

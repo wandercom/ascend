@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 import shutil
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, TypedDict
+from xml.sax.saxutils import escape
 
 # Day name → cron weekday (0=Sunday in cron, but Python weekday 0=Monday)
 _DAY_MAP = {
@@ -20,6 +23,10 @@ _DAY_MAP = {
 }
 
 _CRON_WEEKDAY_TO_PYTHON = {0: 6, 1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5}
+
+_BIWEEKLY_DAYS = "8-14,22-28"
+_BIWEEKLY_WEEKDAYS = {f"{day}#2,{day}#4": day for day in _CRON_WEEKDAY_TO_PYTHON}
+_LAUNCHD_SCHEDULE = "ASCEND_BIWEEKLY_SCHEDULE"
 
 _PLIST_TEMPLATE = """\
 <?xml version="1.0" encoding="UTF-8"?>
@@ -35,7 +42,7 @@ _PLIST_TEMPLATE = """\
         <string>-l</string>
         <string>-c</string>
         <string>{ascend_path} schedule-run {schedule_name}</string>
-    </array>
+    </array>{environment}
     <key>StartCalendarInterval</key>
 {calendar_intervals}
     <key>StandardOutPath</key>
@@ -67,7 +74,8 @@ def schedule_to_cron(
 ) -> str:
     """Convert human-friendly schedule spec to a cron expression.
 
-    Returns a standard 5-field cron: minute hour day-of-month month day-of-week
+    Returns a standard 5-field cron: minute hour day-of-month month day-of-week.
+    Use schedule_rule before storing it to preserve biweekly occurrences.
     """
     if daily:
         return f"{minute} {hour} * * *"
@@ -83,7 +91,7 @@ def schedule_to_cron(
         if day is None:
             raise ValueError(f"Unknown day: {biweekly}")
         # Biweekly: 2nd and 4th occurrence → days 8-14 and 22-28
-        return f"{minute} {hour} 8-14,22-28 * {day}"
+        return f"{minute} {hour} {_BIWEEKLY_DAYS} * {day}"
     if monthly:
         # monthly is a comma-separated string of day numbers
         return f"{minute} {hour} {monthly} * *"
@@ -125,6 +133,52 @@ def _expand_field(field: str, min_val: int, max_val: int) -> set[int]:
     return values
 
 
+def _biweekly_weekday(fields: dict[str, str], *, legacy: bool = False) -> Optional[int]:
+    if fields["month"] != "*":
+        return None
+    if fields["dom"] == "*":
+        return _BIWEEKLY_WEEKDAYS.get(fields["dow"])
+
+    # The old --biweekly encoding is ambiguous outside a stored schedule.
+    if (
+        legacy
+        and fields["dom"] == _BIWEEKLY_DAYS
+        and fields["dow"] in ("0", "1", "2", "3", "4", "5", "6")
+        and fields["hour"].isdecimal()
+        and fields["minute"].isdecimal()
+    ):
+        return int(fields["dow"])
+    return None
+
+
+def schedule_rule(cron_expr: str) -> str:
+    """Use explicit weekday occurrences in stored schedules (4#2,4#4 for Thursdays).
+
+    The five fields from schedule_to_cron or an older schedule would otherwise
+    match either the day range or the weekday when read as ordinary cron.
+    """
+    fields = parse_cron(cron_expr)
+    day = _biweekly_weekday(fields, legacy=True)
+    if day is None:
+        return cron_expr
+    return f"{fields['minute']} {fields['hour']} * * {day}#2,{day}#4"
+
+
+def _biweekly_date(when: datetime, weekday: int) -> bool:
+    occurrence = (when.day - 1) // 7 + 1
+    return when.weekday() == _CRON_WEEKDAY_TO_PYTHON[weekday] and occurrence in (2, 4)
+
+
+def should_run_schedule(name: str, cron_expr: str, enabled: bool) -> bool:
+    """Only biweekly launchd jobs need a date check. Manual runs are immediate."""
+    if os.environ.get(_LAUNCHD_SCHEDULE) != name:
+        return True
+    if not enabled:
+        return False
+    weekday = _biweekly_weekday(parse_cron(cron_expr), legacy=True)
+    return weekday is not None and _biweekly_date(datetime.now(), weekday)
+
+
 def compute_next_run(cron_expr: str, after: Optional[datetime] = None) -> str:
     """Compute next run time from a cron expression.
 
@@ -134,11 +188,12 @@ def compute_next_run(cron_expr: str, after: Optional[datetime] = None) -> str:
         after = datetime.now()
 
     fields = parse_cron(cron_expr)
+    biweekly = _biweekly_weekday(fields)
     minutes = _expand_field(fields["minute"], 0, 59)
     hours = _expand_field(fields["hour"], 0, 23)
     doms = _expand_field(fields["dom"], 1, 31)
     months = _expand_field(fields["month"], 1, 12)
-    dows = _expand_field(fields["dow"], 0, 6)
+    dows = {biweekly} if biweekly is not None else _expand_field(fields["dow"], 0, 6)
 
     dom_any = fields["dom"] == "*"
     dow_any = fields["dow"] == "*"
@@ -158,8 +213,9 @@ def compute_next_run(cron_expr: str, after: Optional[datetime] = None) -> str:
 
         # Cron semantics: if both dom and dow are restricted (not *),
         # match on EITHER. If only one is restricted, match on that one.
-        day_match = True
-        if dom_any and dow_any:
+        if biweekly is not None:
+            day_match = _biweekly_date(candidate, biweekly)
+        elif dom_any and dow_any:
             day_match = True
         elif dom_any:
             # Convert Python weekday (Mon=0) to cron weekday (Sun=0)
@@ -203,6 +259,10 @@ def describe_cron(cron_expr: str) -> str:
 
     if fields["dom"] == "*" and fields["month"] == "*" and fields["dow"] != "*":
         day_names = {0: "Sun", 1: "Mon", 2: "Tue", 3: "Wed", 4: "Thu", 5: "Fri", 6: "Sat"}
+        biweekly = _biweekly_weekday(fields)
+        if biweekly is not None:
+            desc = f"2nd and 4th {day_names[biweekly]} of each month"
+            return f"{desc} at {time_str}" if time_str else desc
         dows = _expand_field(fields["dow"], 0, 6)
         days = ", ".join(day_names.get(d, str(d)) for d in sorted(dows))
         return f"every {days} at {time_str}" if time_str else f"every {days}"
@@ -250,6 +310,10 @@ def _cron_to_calendar_intervals(cron_expr: str) -> str:
         # Weekdays
         for dow in range(1, 6):
             intervals.append({"Weekday": dow, "Hour": hour_val, "Minute": minute_val})
+    elif (weekday := _biweekly_weekday(fields, legacy=True)) is not None:
+        # launchd treats Day and Weekday as alternatives. Wake on the weekday
+        # and let schedule-run check the occurrence.
+        intervals.append({"Weekday": weekday, "Hour": hour_val, "Minute": minute_val})
     elif fields["dow"] != "*" and fields["dom"] == "*":
         # Specific weekdays
         for dow in _expand_field(fields["dow"], 0, 6):
@@ -308,12 +372,26 @@ def write_plist(
     log_path = str(schedules_dir / f"{schedule_name}.log")
     calendar_xml = _cron_to_calendar_intervals(cron_expr)
 
+    environment = ""
+    if _biweekly_weekday(parse_cron(cron_expr), legacy=True) is not None:
+        environment = f"""
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>{_LAUNCHD_SCHEDULE}</key>
+        <string>{escape(schedule_name)}</string>
+    </dict>"""
+
+    # Pass the same literal name through both the shell and the plist.
+    name_arg = shlex.quote(schedule_name)
+    if schedule_name.startswith("-"):
+        name_arg = f"-- {name_arg}"
     content = _PLIST_TEMPLATE.format(
-        label=label,
-        ascend_path=ascend_path,
-        schedule_name=schedule_name,
+        label=escape(label),
+        ascend_path=escape(shlex.quote(ascend_path)),
+        schedule_name=escape(name_arg),
+        environment=environment,
         calendar_intervals=calendar_xml,
-        log_path=log_path,
+        log_path=escape(log_path),
     )
 
     plist_dir = Path.home() / "Library" / "LaunchAgents"
