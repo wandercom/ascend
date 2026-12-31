@@ -92,17 +92,22 @@ def test_line_counts_are_not_listed_as_uncollected(guide: str) -> None:
     assert not re.search(rf"{counts}[\s:|–—-]*(?:are\s+)?{gap}", guide)
 
 
-@pytest.mark.parametrize(
-    ("member", "field"),
-    [("Neri", "fixed_by_others"), ("Luma", "fixes_others")],
-)
-def test_rework_direction(guide: str, member: str, field: str) -> None:
+@pytest.fixture
+def rework_metrics() -> dict:
     touches = {("blue", "wing.py"): [
         (int((START - 2 * DAY).timestamp()), "Neri", False),
         (int(START.timestamp()), "Luma", True),
     ]}
     read = GithubRead(window=SLICE, handles=["Neri", "Luma"], rework=_rework_events(touches))
-    metrics = slice_metrics(read, SLICE)[member]
+    return slice_metrics(read, SLICE)
+
+
+@pytest.mark.parametrize(
+    ("member", "field"),
+    [("Neri", "fixed_by_others"), ("Luma", "fixes_others")],
+)
+def test_rework_direction(guide: str, rework_metrics: dict, member: str, field: str) -> None:
+    metrics = rework_metrics[member]
     assert metrics[field] == 1
 
     # Both counts are one. A correct number beside the wrong person is still wrong.
@@ -145,17 +150,27 @@ def _repair_count(example: str, member: str, field: str) -> float:
     "neri’s fixed_by_others is one. luma’s fixes_others equals 1.",
     "luma’s fixes_others and neri’s fixed_by_others each increase by one.",
 ])
-def test_rework_increments_both_counters(example: str) -> None:
-    assert _repair_count(example, "Neri", "fixed_by_others") == 1
-    assert _repair_count(example, "Luma", "fixes_others") == 1
+def test_rework_increments_both_counters(guide: str, rework_metrics: dict, example: str) -> None:
+    # The published example and each alternative must independently match the same repair.
+    neri = rework_metrics["Neri"]["fixed_by_others"]
+    luma = rework_metrics["Luma"]["fixes_others"]
+    for text in (example, _context(guide, "fixed_by_others")):
+        assert _repair_count(text, "Neri", "fixed_by_others") == 1 == neri
+    for text in (example, _context(guide, "fixes_others")):
+        assert _repair_count(text, "Luma", "fixes_others") == 1 == luma
     with pytest.raises(AssertionError):
         _repair_count(example, "Luma", "fixed_by_others")
 
 
-def test_rework_values_are_counts_for_the_named_field() -> None:
+def test_rework_values_are_counts_for_the_named_field(guide: str, rework_metrics: dict) -> None:
+    metrics = rework_metrics["Luma"]
     row = "| luma | fixed_by_others = 0 | fixes_others = 1 |"
-    assert _repair_count(row, "Luma", "fixed_by_others") == 0
-    assert _repair_count(row, "Luma", "fixes_others") == 1
+    assert _repair_count(row, "Luma", "fixed_by_others") == 0 == metrics["fixed_by_others"]
+    for text in (row, _context(guide, "fixes_others")):
+        assert _repair_count(text, "Luma", "fixes_others") == 1 == metrics["fixes_others"]
+    neri = rework_metrics["Neri"]["fixed_by_others"]
+    example = _context(guide, "fixed_by_others")
+    assert _repair_count(example, "Neri", "fixed_by_others") == 1 == neri
     with pytest.raises(AssertionError):
         _repair_count("neri: fixed_by_others = 1 / 2", "Neri", "fixed_by_others")
 
@@ -207,27 +222,46 @@ def test_merges_without_human_approval(guide: str, tavi_metrics: dict) -> None:
 
 def test_approval_rate_needs_a_denominator(guide: str, tavi_metrics: dict) -> None:
     context = _context(guide, "prs_merged_without_human_approval")
-    _check_approval_rate(context, tavi_metrics["prs_merged"])
+    _check_approval_rate(context, tavi_metrics)
 
 
-def _check_approval_rate(context: str, merged: int) -> None:
+@pytest.mark.parametrize("counts", [
+    "", "prs_merged = 2.", "prs_merged_without_human_approval = 1.",
+])
+def test_approval_formula_needs_published_counts(
+    guide: str, tavi_metrics: dict, counts: str,
+) -> None:
+    field = "prs_merged_without_human_approval"
+    _check_approval_rate(_context(guide, field), tavi_metrics)
+    with pytest.raises(AssertionError):
+        _check_approval_rate(f"rate. {counts} {field} / prs_merged", tavi_metrics)
+
+
+def _check_approval_rate(context: str, metrics: dict) -> None:
     assert re.search(r"\b(?:rates?|share|fraction|percent\w*|proportion|ratio)\b|%", context)
     assert re.search(
         r"\b(?:prs_merged|denominator)\b|1\s*[/÷]\s*2|(?:all|total|over|by)\s+merg",
         context,
     )
-    assert _published(context, "prs_merged") == merged
     field = "prs_merged_without_human_approval"
     text = re.sub(r"\bsum\s*\(\s*(\w+)\s*\)", r"\1", context)
-    formula = re.search(rf"\b{field}\s*(?:[/÷]|over|(?:divided\s+)?by)\s*prs_merged\b", text)
+    ratio = re.compile(rf"\b{field}\s*(?:[/÷]|over|(?:divided\s+)?by)\s*prs_merged\b")
+    formula = ratio.search(text)
     assert formula, "Use all merged PRs as the denominator for zero observed approvals"
+
+    # Keep the worked percentage attached to the rate when counts precede their labels.
+    counts = ratio.sub("rate", text)
+    merged = metrics["prs_merged"]
+    assert _published(counts, "prs_merged") == merged == 2
+    unapproved = _published(counts, field)
+    assert unapproved == metrics[field] == 1
     fraction = re.match(
         r"\s*[(=]?\s*([+-]?\d+)\s*[/÷]\s*([+-]?\d+)(?:\s*=\s*([+-]?\d+(?:\.\d+)?)\s*%)?",
         text[formula.end():],
     )
     if fraction:
         count, total, percent = fraction.groups()
-        assert (int(count), int(total)) == (_published(context, field), merged)
+        assert (int(count), int(total)) == (unapproved, merged)
         if percent is not None:
             assert float(percent) == 100 * int(count) / merged
 
@@ -238,17 +272,27 @@ def _check_approval_rate(context: str, merged: int) -> None:
     (2, "prs_merged_without_human_approval / prs_merged (1/7)"),
     (2, "prs_merged_without_human_approval / prs_merged (1/2 = -50%)"),
 ])
-def test_incorrect_approval_denominator(total: int, formula: str) -> None:
+def test_incorrect_approval_denominator(
+    guide: str, tavi_metrics: dict, total: int, formula: str,
+) -> None:
+    # The guide must be correct before we check that the malformed variant fails.
+    _check_approval_rate(_context(guide, "prs_merged_without_human_approval"), tavi_metrics)
     example = f"review rate. tavi: prs_merged = {total}, prs_merged_without_human_approval = 1."
     with pytest.raises(AssertionError):
-        _check_approval_rate(f"{example} {formula}", 2)
+        _check_approval_rate(f"{example} {formula}", tavi_metrics)
 
 
-def test_observed_rate_can_use_sums() -> None:
-    _check_approval_rate(
-        "rate: prs_merged = two, prs_merged_without_human_approval = one. "
-        "sum(prs_merged_without_human_approval) / sum(prs_merged) (1 / 2 = 50%)", 2,
+@pytest.mark.parametrize("counts", [
+    "prs_merged = two, prs_merged_without_human_approval = one",
+    "two prs_merged, one prs_merged_without_human_approval",
+])
+def test_observed_rate_can_use_sums(guide: str, tavi_metrics: dict, counts: str) -> None:
+    example = (
+        f"rate: {counts}. "
+        "sum(prs_merged_without_human_approval) / sum(prs_merged) (1 / 2 = 50%)"
     )
+    for text in (example, _context(guide, "prs_merged_without_human_approval")):
+        _check_approval_rate(text, tavi_metrics)
 
 
 def test_approval_observation_time(guide: str) -> None:
