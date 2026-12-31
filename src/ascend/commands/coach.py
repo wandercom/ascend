@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from typing import Any, NamedTuple, Optional
@@ -689,6 +690,29 @@ def _has_sync_gap(
     return bool(subtract(period, spans))
 
 
+def _snapshot_count(value: Any) -> int | None:
+    """Keep whole counts additive even when a slice stores a JSON float."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return value if type(value) is int and value >= 0 else None
+
+
+def _pair_bug_counts(metrics: dict) -> None:
+    """Keep each slice's bugs and touched issues together when rebuilding a day."""
+    from ascend.analysis.peer_comparison import _measurement
+
+    if "issues_touched" not in metrics:
+        metrics.pop("bug_issues", None)
+        return
+    bugs = _snapshot_count(metrics.get("bug_issues"))
+    if "bug_issues" not in metrics and _measurement(metrics.get("bug_share")) == 0:
+        bugs = 0  # Sparse snapshots can report a measured zero directly.
+    if bugs is None or bugs > metrics["issues_touched"]:
+        metrics["issues_touched"] = 0
+        bugs = 0
+    metrics["bug_issues"] = bugs
+
+
 def _analysis_days(
     conn: sqlite3.Connection, member_id: int, window: _AnalysisWindow,
 ) -> tuple[list[dict], int | None, str | None, set[str]]:
@@ -733,13 +757,14 @@ def _analysis_days(
             count = metrics.get(key)
             if type(count) is not int or count < 0:
                 missing.add(key)
-        # Keep counters additive across slices. An explicit null issues_touched
-        # must still block the legacy fallback to issues_completed.
-        for key in (
-            "prs_merged", "reviews_given", "reopened", "issues_completed", "issues_touched",
-        ):
-            if key in metrics and type(metrics[key]) not in (int, float):
+            if key in metrics and type(count) not in (int, float):
                 metrics[key] = 0
+        # Normalize after checking approval evidence. Keep an explicit null
+        # touched count present so it can't fall back to completed issues.
+        for key in ("prs_merged", "issues_completed", "issues_touched"):
+            if key in metrics:
+                metrics[key] = _snapshot_count(metrics[key]) or 0
+
         # A split day recomputes the percentile before we check for a measured zero.
         if "pr_cycle_hours" in metrics:
             samples = metrics["pr_cycle_hours"]
@@ -761,6 +786,11 @@ def _analysis_days(
         missing.update((
             "merges_per_week", "reviews_given", "reopened", "pr_cycle_p85_hours", "bug_share",
         ))
+    # A single snapshot carries its share directly, independent of bug_issues.
+    slices = Counter(snapshot["date"] for snapshot in snapshots)
+    for snapshot in snapshots:
+        if slices[snapshot["date"]] > 1:
+            _pair_bug_counts(snapshot["metrics"])
     return merge_days(snapshots), None if gap else unapproved, gap, missing
 
 
