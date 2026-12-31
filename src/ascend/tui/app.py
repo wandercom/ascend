@@ -12,6 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
     ContentSwitcher,
+    DataTable,
     Footer,
     Header,
     Markdown,
@@ -125,6 +126,8 @@ class AscendApp(App):
         Binding("5", "switch_panel('coaching')", "Coaching", show=False),
         Binding("6", "switch_panel('schedules')", "Schedules", show=False),
         Binding("r", "refresh", "Refresh"),
+        Binding("j", "move_table_cursor('down')", "Next row", show=False),
+        Binding("k", "move_table_cursor('up')", "Previous row", show=False),
         Binding("question_mark", "help_overlay", "Help", show=False),
     ]
 
@@ -171,6 +174,15 @@ class AscendApp(App):
         panel = self.query_one(f"#{self._active_panel}")
         if hasattr(panel, "refresh_data"):
             panel.refresh_data()
+
+    def action_move_table_cursor(self, direction: str) -> None:
+        table = self.focused
+        if not isinstance(table, DataTable) or not table.row_count:
+            return
+        if direction == "down":
+            table.action_cursor_down()
+        elif direction == "up":
+            table.action_cursor_up()
 
     def action_show_member(self, member_id: int) -> None:
         self.action_switch_panel("roster")
