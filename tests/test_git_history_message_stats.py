@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 import pytest
 
-from ascend.integrations.git_history import read_history
+from ascend.config import GIT_LOG_TIMEOUT_SECONDS
+from ascend.integrations import git_history
 from ascend.integrations.github_metrics import slice_metrics
 from ascend.integrations.github_window import read_github
 from ascend.sync_windows import Window
@@ -20,13 +21,40 @@ WINDOW = Window(since=START - 12 * HOUR, until=START)
 MEMBERS = [{"github": "nemi"}, {"github": "veli"}, {"github": "liri"}]
 
 
+@pytest.fixture(params=[0, 11])
+def git_log_clock(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Simulate immediate and slow history reads without timing real local commands."""
+    log_seconds = request.param
+    communicate = subprocess.Popen.communicate
+    elapsed = 0.0
+
+    def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    def wait(proc, input=None, timeout=None):
+        if proc.args[:2] == ["git", "-C"] and proc.args[3:4] == ["log"]:
+            advance(log_seconds)
+            if timeout is not None and log_seconds > timeout:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+        return communicate(proc, input)
+
+    with (
+        patch.object(subprocess.Popen, "communicate", wait),
+        patch.object(git_history, "time") as clock,
+    ):
+        clock.monotonic.side_effect = lambda: elapsed
+        clock.sleep.side_effect = advance
+        yield
+
+
 @pytest.fixture
-def ws(tmp_path: Path) -> Iterator[History]:
+def ws(tmp_path: Path, git_log_clock: None) -> Iterator[History]:
     # Use History's local git and gh stub. The window reader takes its roster directly.
     with patch.object(History, "run"):
         history = History(tmp_path)
     (history.repo / "src").mkdir()
-    history.direct(orbit={"width": 1})
+    history.direct(orbit={"delay": 0})  # Record attempts without the timed worker gate.
     with patch.dict(os.environ, history.settings, clear=True):
         yield history
 
@@ -35,6 +63,8 @@ def collect(ws: History) -> dict:
     read = read_github(MEMBERS, str(ws.repo.parent), "sample", WINDOW, START, workers=1)
     assert read.status == "complete", read.reason
     assert (ws.home / "attempts").read_text().splitlines() == ["orbit"]
+    # The worker gate runs in another process with its own real timeout.
+    assert not (ws.home / "events").exists()
     return slice_metrics(read, WINDOW)
 
 
@@ -117,7 +147,9 @@ def test_body_keeps_a_row_identical_to_the_real_change(ws: History) -> None:
 
     # A full local repository needs only one command for both the body and the stats.
     with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as command:
-        history = read_history(ws.repo, WINDOW.since.isoformat(), limit=10)
+        history = git_history.read_history(
+            ws.repo, WINDOW.since.isoformat(), limit=GIT_LOG_TIMEOUT_SECONDS,
+        )
     command.assert_called_once()
     assert history.status == "complete", history.reason
     record, = history.records
