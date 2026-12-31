@@ -12,7 +12,10 @@ query($teamId: ID!, $assignee: String!, $after: DateTimeOrDuration!, $first: Int
   issues(
     filter: {
       team: { id: { eq: $teamId } }
-      assignee: { name: { containsIgnoreCase: $assignee } }
+      or: [
+        { assignee: { name: { containsIgnoreCase: $assignee } } }
+        { assignee: { displayName: { containsIgnoreCase: $assignee } } }
+      ]
       updatedAt: { gte: $after }
     }
     first: $first
@@ -82,7 +85,10 @@ def _read_reopens(
     found: set[tuple[Any, datetime]],
 ) -> Optional[str]:
     """Collect transitions for one history, returning a reason if it is incomplete."""
-    member_lower = member_name.lower()
+    member_name = member_name.strip()
+    if not member_name:
+        return None
+
     cursor: Optional[str] = None
     seen_cursors: set[str] = set()
     while True:
@@ -99,7 +105,7 @@ def _read_reopens(
         if not isinstance(nodes, list):
             return "missing or invalid issue list"
         for issue in nodes:
-            if not isinstance(issue, dict) or not linear._assignee_matches(issue, member_lower):
+            if not isinstance(issue, dict) or not linear._assignee_matches(issue, member_name):
                 continue
             problem = _read_issue_history(api_key, issue, found)
             if problem:
