@@ -16,6 +16,13 @@ def _get_conn() -> sqlite3.Connection:
     return get_connection(DB_PATH)
 
 
+def _render_error(args: argparse.Namespace, message: str, *, text_prefix: str = "Error: ") -> None:
+    if getattr(args, "json", False):
+        render_output({"error": message}, json_mode=True)
+    else:
+        render_output(f"{text_prefix}{message}")
+
+
 def cmd_team_list(args: argparse.Namespace) -> None:
     """List all teams."""
     conn = _get_conn()
@@ -56,7 +63,7 @@ def cmd_team_create(args: argparse.Namespace) -> None:
     existing = conn.execute("SELECT id FROM teams WHERE LOWER(name) = LOWER(?)", (args.name,)).fetchone()
     if existing:
         conn.close()
-        render_output(f"Error: team '{args.name}' already exists (id={existing['id']})")
+        _render_error(args, f"team '{args.name}' already exists (id={existing['id']})")
         return
 
     # Resolve lead
@@ -70,7 +77,7 @@ def cmd_team_create(args: argparse.Namespace) -> None:
             lead_id = lead_row["id"]
         else:
             conn.close()
-            render_output(f"Error: member '{args.lead}' not found")
+            _render_error(args, f"member '{args.lead}' not found")
             return
 
     # Resolve parent
@@ -83,7 +90,7 @@ def cmd_team_create(args: argparse.Namespace) -> None:
             parent_id = parent_row["id"]
         else:
             conn.close()
-            render_output(f"Error: parent team '{args.parent}' not found")
+            _render_error(args, f"parent team '{args.parent}' not found")
             return
 
     conn.execute(
@@ -114,7 +121,7 @@ def cmd_team_add(args: argparse.Namespace) -> None:
     ).fetchone()
     if not team_row:
         conn.close()
-        render_output(f"Error: team '{args.team}' not found")
+        _render_error(args, f"team '{args.team}' not found")
         return
 
     # Resolve member
@@ -124,7 +131,7 @@ def cmd_team_add(args: argparse.Namespace) -> None:
     ).fetchone()
     if not member_row:
         conn.close()
-        render_output(f"Error: member '{args.member}' not found")
+        _render_error(args, f"member '{args.member}' not found")
         return
 
     role = getattr(args, "role", None) or "member"
@@ -137,7 +144,7 @@ def cmd_team_add(args: argparse.Namespace) -> None:
         conn.commit()
     except sqlite3.IntegrityError:
         conn.close()
-        render_output(f"{member_row['name']} is already in {team_row['name']}")
+        _render_error(args, f"{member_row['name']} is already in {team_row['name']}", text_prefix="")
         return
 
     conn.close()
@@ -163,7 +170,7 @@ def cmd_team_show(args: argparse.Namespace) -> None:
     ).fetchone()
     if not team_row:
         conn.close()
-        render_output(f"Error: team '{args.team}' not found")
+        _render_error(args, f"team '{args.team}' not found")
         return
 
     # Get lead
@@ -198,7 +205,7 @@ def cmd_team_show(args: argparse.Namespace) -> None:
         data["lead_name"] = lead_name
         data["members"] = [dict(m) for m in members]
         data["children"] = [dict(c) for c in children]
-        render_output(data, json_mode=True)
+        render_output(data, json_mode=True, copy=getattr(args, "copy", False))
     else:
         lines = [f"## {team_row['name']}\n"]
         if team_row["description"]:
