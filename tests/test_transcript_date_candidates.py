@@ -8,10 +8,9 @@ from pathlib import Path
 import pytest
 
 from ascend.db import get_connection
-from ascend.transcript import detect_date, parse_transcript
+from ascend.transcript import check_duplicate, detect_date, parse_transcript
 from tests.test_meeting import meeting_db as meeting_db
-from tests.test_meeting_folder_model import Model, Note, _command, model as model
-from tests.test_meeting_model import snapshot
+from tests.test_meeting_folder_model import Model, Note, _command, _folder_snapshot, model as model
 
 
 @pytest.mark.parametrize(("filename", "member_name"), [
@@ -38,6 +37,15 @@ def test_embedded_filename_date_precedes_content() -> None:
 
 def test_impossible_filename_date_does_not_hide_correction() -> None:
     assert detect_date("2031-02-30_corrected_2031-02-28.txt", "Draft") == "2031-02-28"
+
+
+@pytest.mark.parametrize(("filename", "content", "expected"), [
+    ("2031-13-2032-02-29.txt", "Draft", "2032-02-29"),
+    ("notes.txt", "2031-13-2032-02-29", "2032-02-29"),
+    ("2031-12-2032-02-29.txt", "Draft", "2031-12-20"),
+], ids=["invalid-prefix", "in-content", "valid-prefix"])
+def test_first_valid_overlapping_date(filename: str, content: str, expected: str) -> None:
+    assert detect_date(filename, content) == expected
 
 
 def test_first_valid_filename_date_wins_in_reading_order() -> None:
@@ -114,6 +122,9 @@ def test_reimport_skips_same_filename_member_and_date(
 ) -> None:
     args = ("ingest", str(dated_transcript), "--member", "17", "--no-llm")
     first = _command(*args)
+    with closing(get_connection(meeting_db)) as conn:
+        assert check_duplicate(dated_transcript.name, 17, "2031-05-06", conn)
+        assert not check_duplicate(dated_transcript.name, 17, "2031-05-09", conn)
     second = _command(*args)
 
     assert first["skipped"] == []
@@ -137,13 +148,16 @@ def test_distinct_meeting_key_leaves_historical_row_untouched(
     with closing(get_connection(meeting_db)) as conn:
         with conn:
             conn.execute(
-                "INSERT INTO meetings (source_file, member_id, date, raw_text) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO meetings (source_file, member_id, date, raw_text, created_at) "
+                "VALUES (?, ?, ?, ?, '2031-05-09 12:00:00')",
                 (source_file, member_id, date, dated_transcript.read_text(encoding="utf-8")),
             )
-        previous = snapshot(conn)["meetings"]
+        previous = _folder_snapshot(conn)["meetings"]
+        historical, = previous.values()
+        assert historical["date"] == date
+        assert "created_at" not in historical
         report = _command("ingest", str(dated_transcript), "--member", "17", "--no-llm")
-        stored = snapshot(conn)["meetings"]
+        stored = _folder_snapshot(conn)["meetings"]
 
     assert report["skipped"] == []
     entry, = report["ingested"]
