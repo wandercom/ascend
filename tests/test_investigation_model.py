@@ -149,6 +149,46 @@ def test_inclusive_utc_cutoff(conn: sqlite3.Connection, since: str) -> None:
     assert inv.misfire_audit(conn, since=since) == expected
 
 
+@pytest.mark.parametrize("since, counts", [
+    # Just after the misfire, even with precision beyond datetime's six digits.
+    ("2032-05-10 10:00:00.0000001", (2, 0)),
+    ("2032-05-10T10:00:00.0000001Z", (2, 0)),
+    ("20320510T100000.00000000000000000000000000001Z", (2, 0)),
+    ("2032-05-10T10:00:00-00:00:00.0000001", (2, 0)),
+    # Different spellings of the exact instant of the misfire.
+    ("2032-05-10T10:00:00", (3, 1)),
+    ("2032-05-10t10:00:00.0000000z", (3, 1)),
+    (" 2032-W20-1T12:00+0200 ", (3, 1)),
+    ("2032-05-10T11:00:00.0000001+01:00:00.0000001", (3, 1)),
+    # Non-ISO cutoffs retain the original SQLite text comparison.
+    ("2032-05-10x10:00:00", (1, 0)),
+    ("2032-05-10+10:00:00", (1, 0)),
+    ("2032-05-10T10:00:00+00:60", (1, 0)),
+    ("2032-05", (3, 1)),
+    ("10:00:00.0000001", (4, 2)),
+    ("", (4, 2)),
+])
+def test_cutoff_precision_and_separator(
+    conn: sqlite3.Connection, since: str, counts: tuple[int, int],
+) -> None:
+    _dated_flag(conn, "amber", "2032-04-30 23:59:59", "misfire")
+    _dated_flag(conn, "amber", "2032-05-10 10:00:00", "misfire")
+    _dated_flag(conn, "amber", "2032-05-10 10:00:01", "context")
+    _dated_flag(conn, "amber", "2032-05-11 00:00:00", "performance")
+
+    assert inv.misfire_audit(conn, since=since) == _expected_audit({"amber": counts}, since)
+
+
+def test_submicrosecond_flag_times_across_offsets(conn: sqlite3.Connection) -> None:
+    _dated_flag(conn, "amber", "2032-05-10 10:00:00.12345669", "misfire")
+    _dated_flag(conn, "teal", "2032-05-10T08:00:00.1234567-02:00", "context")
+    _dated_flag(conn, "coral", "2032-05-10T10:00:00.12345671Z", "performance")
+
+    since = "2032-05-10T12:00:00,123456700+02:00"
+    expected = _expected_audit({"teal": (1, 0), "coral": (1, 0)}, since)
+    assert inv.misfire_audit(conn, since=since) == expected
+
+
 def test_offset_cutoff_uses_flag_creation_across_midnight(conn: sqlite3.Connection) -> None:
     _dated_flag(conn, "coral", "2032-02-01 01:29:59", "context")
     _dated_flag(conn, "violet", "2032-02-01 01:30:00", "misfire")

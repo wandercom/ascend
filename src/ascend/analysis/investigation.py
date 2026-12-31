@@ -25,8 +25,10 @@ The module is self-sufficient about its own tables via the idempotent
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
-from datetime import datetime
+from calendar import timegm
+from decimal import Decimal, localcontext
 from typing import Any, Optional
 
 from ascend.worktime import parse_instant
@@ -334,14 +336,47 @@ def list_violations(conn: sqlite3.Connection) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def _audit_instant(text: Optional[str]) -> Optional[datetime]:
-    """Parse a flag time or cutoff as UTC, including a lowercase ``z`` suffix."""
-    if isinstance(text, str) and text.rstrip().endswith("z"):
-        text = text.rstrip()[:-1] + "Z"
+# fromisoformat accepts arbitrary date/time separators and normalizes invalid
+# offset minutes. Keep those inputs on the audit's original text filter.
+_AUDIT_TIMESTAMP = re.compile(
+    r"""
+    (\d{4}-\d{2}-\d{2} | \d{8} | \d{4}-?W\d{2}(?:-?\d)?)
+    (?:
+        ([ Tt]\d{2}(?::?\d{2}){0,2}) (?:[.,](\d+))?
+        (?:[Zz] | ([+-]\d{2}(?::?[0-5]\d){0,2}) (?:[.,](\d+))?)?
+    )?
+    """,
+    re.ASCII | re.VERBOSE,
+)
+
+
+def _audit_instant(text: Optional[str]) -> Optional[Decimal]:
+    """Return exact UTC seconds for a flag time or cutoff."""
+    if not isinstance(text, str):
+        return None
+    match = _AUDIT_TIMESTAMP.fullmatch(text.strip())
+    if match is None:
+        return None
+
+    # Leave fractions out of datetime, which truncates them to microseconds.
+    day, clock, fraction, offset, offset_fraction = match.groups("")
     try:
-        return parse_instant(text)
+        instant = parse_instant(day + clock + offset)
     except OverflowError:  # Applying the offset can exceed datetime's range.
         return None
+    if instant is None:
+        return None
+
+    seconds = Decimal(timegm(instant.utctimetuple()))
+    if not fraction and not offset_fraction:
+        return seconds
+    # Unix seconds need at most 12 whole digits for a four-digit year.
+    with localcontext(prec=12 + max(len(fraction), len(offset_fraction))):
+        if fraction:
+            seconds += Decimal("0." + fraction)
+        if offset_fraction:
+            seconds -= Decimal(offset[0] + "0." + offset_fraction)
+        return seconds
 
 
 def misfire_audit(
@@ -355,12 +390,12 @@ def misfire_audit(
 
     ``since`` optionally restricts the audit to flags created on/after the given
     ISO timestamp. Dates start at midnight UTC and offset-free times are UTC.
+    Non-ISO cutoffs such as a year prefix retain SQLite's text comparison.
 
     Returns a dict with ``threshold``, per-``dimensions`` breakdown, and an
     ``overall`` summary.
     """
     cutoff = _audit_instant(since)
-    # Preserve the previous text filter for non-ISO inputs such as a year prefix.
     rows = conn.execute(
         """
         SELECT f.dimension AS dimension, i.verdict AS verdict,
