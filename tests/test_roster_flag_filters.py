@@ -2,9 +2,11 @@
 
 import json
 import random
+from collections import Counter
 from contextlib import closing
+from functools import cache
 from time import monotonic
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -32,6 +34,14 @@ FLAGS = ("oncall", "pto", "pip", "flight_risk", "a%_b", "x'y", "")
 
 def request(*args):
     return _capture_json(list(args))
+
+
+@pytest.fixture
+def build_parser(monkeypatch):
+    # Share only the CLI grammar within this test. Each call still parses fresh arguments.
+    build = Mock(wraps=cli._build_parser)
+    monkeypatch.setattr(cli, "_build_parser", cache(build))
+    return build
 
 
 @pytest.fixture
@@ -244,8 +254,9 @@ def step(db, flags, action, capsys):
     return issue
 
 
-def test_flag_sequences(make_roster, capsys):
+def test_flag_sequences(make_roster, capsys, build_parser):
     start = monotonic()
+    completed = Counter()
     discrepancies = []
     for seed in range(1, 11):
         rng = random.Random(seed)
@@ -254,10 +265,27 @@ def test_flag_sequences(make_roster, capsys):
             for index in range(1, 51):
                 action = choose(rng, flags)
                 issue = step(db, flags, action, capsys)
+                completed[seed] += 1
                 if issue:
                     discrepancies.append((seed, index, action, issue))
     assert monotonic() - start < 30
     assert not discrepancies, discrepancies[:3]
+    assert completed == {seed: 50 for seed in range(1, 11)}
+    assert build_parser.call_count == 1
+
+
+@pytest.mark.usefixtures("build_parser")
+def test_list_filters_reset_after_parse_error(make_roster, capsys):
+    with closing(make_roster()) as db:
+        flags = {(1, "A%_B"), (2, "a%_b"), (3, "axb")}
+        for i, tag in sorted(flags):
+            request("roster", "flag", str(i), tag)
+        assert listing(1, "axb", "away") == expected(flags, 1, "axb", "away")
+        incomplete_filter(capsys)
+        assert listing(None, None) == expected(flags)
+        rows = request("roster-list", "--team=t1", "--flag=axb", "--flag=a%_b")
+        assert project(rows) == expected(flags, 1, "a%_b")
+        check_storage(db, flags)
 
 
 def test_removal_during_listing(make_roster):
