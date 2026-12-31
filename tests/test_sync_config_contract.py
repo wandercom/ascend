@@ -73,7 +73,7 @@ def _minimum_one(text: str) -> bool:
     ) is not None
 
 
-def test_config_types_resolve_without_site_packages(component: Path) -> None:
+def _assert_config_types_resolve(component: Path) -> None:
     stub = component / "interface.py"
     check = LOAD_STUB + """
 from typing import get_type_hints
@@ -84,9 +84,40 @@ get_type_hints(stub.load_config)
         [sys.executable, "-B", "-I", "-S", "-c", check, str(stub)],
         capture_output=True,
         text=True,
-        timeout=10,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_config_types_resolve_without_site_packages(component: Path) -> None:
+    _assert_config_types_resolve(component)
+
+
+def test_slow_config_import_can_finish(
+    component: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    completed: list[str] = []
+
+    def slow_import(
+        command: list[str], *, timeout: float | None = None, **kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        # Simulate an import that outlasts any deadline without sleeping.
+        if timeout is not None:
+            raise subprocess.TimeoutExpired(command, timeout)
+        completed.append(command[-1])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", slow_import)
+    _assert_config_types_resolve(component)
+    assert completed == [str(component / "interface.py")]
+
+
+def test_config_import_reports_unresolved_annotation(tmp_path: Path) -> None:
+    (tmp_path / "interface.py").write_text(
+        "class AscendConfig: pass\n"
+        "def load_config() -> 'MissingConfig': ...\n"
+    )
+    with pytest.raises(AssertionError, match="MissingConfig"):
+        _assert_config_types_resolve(tmp_path)
 
 
 @pytest.mark.parametrize(
