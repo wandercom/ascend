@@ -25,6 +25,10 @@ from ascend.output import format_table, print_report, print_status, render_outpu
 
 def cmd_init(args: argparse.Namespace) -> None:
     """Initialize the ~/.ascend workspace."""
+    # Validate existing settings before making any workspace changes.
+    if CONFIG_PATH.exists():
+        load_config()
+
     # Create directories
     for d in [ASCEND_HOME, HISTORY_DIR, TRANSCRIPTS_DIR, SCHEDULES_DIR]:
         d.mkdir(parents=True, exist_ok=True)
@@ -57,6 +61,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
 
     # Config
     config_ok = CONFIG_PATH.exists()
+    cfg = load_config() if config_ok else AscendConfig()
     checks.append(("Config file", "ok" if config_ok else "missing", str(CONFIG_PATH)))
 
     # Database
@@ -68,7 +73,6 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             checks.append((f"  {table}", str(count), "rows"))
 
     # API keys
-    cfg = load_config() if config_ok else AscendConfig()
     optional_sync_credentials = {
         "Linear API key": cfg.linear_api_key_env,
         "Slack bot token": cfg.slack_bot_token_env,
