@@ -2,12 +2,15 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -54,10 +57,34 @@ def _run(home: Path, *args: str, runner: tuple[str, str] = ("-m", "ascend.cli"))
         },
         capture_output=True,
         text=True,
-        timeout=10,
     )
     assert result.returncode == 0, (result.stderr, result.stdout)
     return result.stdout
+
+
+def test_sample_cli_waits_for_completion(sample_home: Path) -> None:
+    with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+        _run(sample_home, "config", "show", "--json")
+    run.assert_called_once()
+    assert run.call_args.kwargs.get("timeout") is None
+
+
+def test_sample_cli_reports_failures(sample_home: Path) -> None:
+    with pytest.raises(AssertionError, match="config key git_workers"):
+        _run(sample_home, "config", "set", "git_workers", "0")
+
+
+@pytest.mark.parametrize("key", ["repos_dir", "reports_dir", "config_dir"])
+def test_sample_absolute_override(sample_home: Path, key: str) -> None:
+    path = sample_home / ".ascend" / "config.yaml"
+    # Uncomment just this setting, leaving its value and any inline comment intact.
+    setting = rf"""^[ \t]*#[ \t]*(["']?{key}["']? *:)"""
+    edited, count = re.subn(setting, r"\1", path.read_text(), count=1, flags=re.MULTILINE)
+    assert count == 1, f"No commented example for {key}"
+    path.write_text(edited)
+    config = json.loads(_run(sample_home, "config", "show", "--json"))
+    assert config[key] == yaml.safe_load(edited)[key]
+    assert Path(config[key]).is_absolute()
 
 
 def test_config_show_uses_home_repos(sample_home: Path) -> None:
