@@ -6,8 +6,9 @@ import argparse
 import json
 import re
 import sqlite3
-from datetime import datetime, timedelta
-from typing import Any, Optional
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from typing import Any, NamedTuple, Optional
 
 from ascend.audit import log_operation
 from ascend.config import DB_PATH, load_config
@@ -643,8 +644,53 @@ def _member_criticality(conn: sqlite3.Connection, member_id: int) -> Optional[st
     return None
 
 
+class _AnalysisWindow(NamedTuple):
+    """Inclusive workspace dates and the instant the first day begins."""
+
+    from_date: str
+    to_date: str | None = None
+    since: datetime | None = None
+
+
+def _has_sync_gap(
+    conn: sqlite3.Connection, snapshots: list[dict], window: _AnalysisWindow,
+) -> bool:
+    """Check for holes between the member's recorded sync spans, including backfills."""
+    from ascend.sync_windows import Window, subtract
+    from ascend.worktime import parse_instant
+
+    spans = []
+    for row in snapshots:
+        if row["source"] != "sync":
+            continue
+        start, end = row.get("window_start"), row.get("window_end")
+        if start is None and end is None:
+            continue  # Legacy snapshots have counters but no recorded span.
+        since, until = parse_instant(start), parse_instant(end)
+        if since is None or until is None or since >= until:
+            return True
+        spans.append(Window(since=since, until=until))
+
+    if not spans:
+        return False
+    first = min(span.since for span in spans)
+    if window.since is not None and first > window.since:
+        # An earlier sync establishes a gap at the start of the report. A
+        # member's first ever sync may legitimately start partway through a day.
+        previous = conn.execute(
+            """SELECT 1 FROM performance_snapshots
+               WHERE member_id = ? AND source = 'sync' AND date < ?
+                 AND window_start IS NOT NULL AND window_end IS NOT NULL LIMIT 1""",
+            (snapshots[0]["member_id"], window.from_date),
+        ).fetchone()
+        if previous:
+            return True
+    period = Window(since=first, until=max(span.until for span in spans))
+    return bool(subtract(period, spans))
+
+
 def _analysis_days(
-    conn: sqlite3.Connection, member_id: int, from_date: str,
+    conn: sqlite3.Connection, member_id: int, window: _AnalysisWindow,
 ) -> tuple[list[dict], int | None, str | None]:
     """Return daily snapshots, the unapproved total if known, and any merge coverage gap."""
     from ascend.snapshot_days import _parsed, merge_days
@@ -654,10 +700,12 @@ def _analysis_days(
     snapshots = []
     unapproved: int | None = 0
     gap = None
+    # SELECT * also works on older, read-only schemas without window columns.
     for row in conn.execute(
-        """SELECT id, date, source, metrics, score FROM performance_snapshots
-           WHERE member_id = ? AND date >= ? ORDER BY date, id""",
-        (member_id, from_date),
+        """SELECT * FROM performance_snapshots
+           WHERE member_id = ? AND date >= ? AND (? IS NULL OR date <= ?)
+           ORDER BY date, id""",
+        (member_id, window.from_date, window.to_date, window.to_date),
     ):
         metrics = _parsed(row["metrics"])
         merged = metrics.get("prs_merged")
@@ -678,22 +726,28 @@ def _analysis_days(
 
     if not snapshots:
         return [], None, "no snapshot data in window"
+    if gap is None and _has_sync_gap(conn, snapshots, window):
+        gap = "gap in GitHub sync coverage"
     return merge_days(snapshots), None if gap else unapproved, gap
 
 
-def _aggregate_member_metrics(conn: sqlite3.Connection, member_id: int, days: int) -> dict:
+def _aggregate_member_metrics(
+    conn: sqlite3.Connection, member_id: int, days: int, *, window: _AnalysisWindow | None = None,
+) -> dict:
     """Aggregate a member's snapshots over the window into one metrics dict.
 
     Sums event-style signals (reopened, merges, commits, reviews); averages rate/latency
     signals (stale_hours, cycle p85, bug_share) over the days that carry them.
 
-    The window is the ``days`` calendar days ending today: today and the
-    ``days - 1`` days before it, by the one clock in the workspace time zone.
-    A member's rows for one day are read as one day.
+    The report fixes the last workspace day once for all members. Outlier
+    analysis keeps its existing open-ended lookback. Rows for one day are
+    read as one day.
     """
     from ascend.worktime import days_ago
 
-    rows, unapproved, gap = _analysis_days(conn, member_id, days_ago(days - 1, load_config()))
+    if window is None:
+        window = _AnalysisWindow(days_ago(days - 1, load_config()))
+    rows, unapproved, gap = _analysis_days(conn, member_id, window)
 
     agg: dict[str, Any] = {
         "reopened": 0, "prs_merged": 0, "commits": 0, "reviews_given": 0,
@@ -999,6 +1053,12 @@ def _fw_metrics(agg: dict, days: int) -> dict:
     }
 
 
+def _analysis_name(name: str) -> str:
+    """Keep a roster name on one line and literal in Markdown."""
+    name = " ".join(name.splitlines()).replace("\t", " ")
+    return re.sub(r"([\\|`*_~\[\]<>]|&(?=#?\w+;))", r"\\\1", name)
+
+
 def _human_review_table(profiles: list[dict]) -> str:
     """Show the observed approval breakdown separately from reviews given."""
     rows = []
@@ -1008,6 +1068,7 @@ def _human_review_table(profiles: list[dict]) -> str:
         approved = metrics["prs_merged_with_human_approval"]
         unapproved = metrics["prs_merged_without_human_approval"]
         rate = metrics["human_review_rate"]
+        standing = p.get("standing", {}).get("human_review_rate")
         if rate is None:
             display = f"unavailable ({p['human_review_rate_reason']})"
         elif approved and rate < 0.01:
@@ -1017,11 +1078,11 @@ def _human_review_table(profiles: list[dict]) -> str:
         else:
             display = f"{rate:.0%}"
         rows.append([
-            p["member"][:21],
+            _analysis_name(p["member"]),
             str(merged) if merged or approved is not None else "—",
             str(approved) if approved is not None else "—",
             str(unapproved) if unapproved is not None else "—",
-            f"{p['standing']['human_review_rate']:+.2f}" if rate is not None else "—",
+            f"{standing:+.2f}" if standing is not None else "—",
             display,
         ])
     return format_table(
@@ -1029,22 +1090,29 @@ def _human_review_table(profiles: list[dict]) -> str:
     )
 
 
-def cmd_report_analysis(args: argparse.Namespace) -> None:
-    """Comprehensive analysis for every engineer, with cohort-relative standing (§0.5)."""
+def _analysis_profiles(
+    conn: sqlite3.Connection, args: argparse.Namespace, days: int,
+) -> list[dict]:
+    """Read all peers and their coverage from the same snapshot during a sync."""
+    from ascend.analysis.cohorts import cohort_key
     from ascend.integrations.frameworks import frameworks_report
     from ascend.integrations.github import first_commit_date, tenure_weeks
-    from ascend.analysis.normalization import cohort_stats, zscore
-    from ascend.analysis.cohorts import cohort_key
+    from ascend.worktime import day_start, today, workspace_zone
 
-    conn = _get_conn()
-    json_mode = getattr(args, "json", False)
-    copy = getattr(args, "copy", False)
-    days = getattr(args, "days", None) or 90
-    sort_key = getattr(args, "sort", None) or "name"
     only_member = getattr(args, "member", None)
     only_team = getattr(args, "team", None)
     config = load_config()
 
+    end = today(config)
+    try:
+        start = end - timedelta(days=days - 1)
+    except OverflowError:  # A lookback beyond the calendar, as in worktime.days_ago.
+        start = date.min
+    since = day_start(start, workspace_zone(config)) if start > date.min else None
+    window = _AnalysisWindow(start.isoformat(), end.isoformat(), since)
+
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
     query = "SELECT * FROM members WHERE status = 'active'"
     members = [dict(r) for r in conn.execute(query).fetchall()]
     if only_member:
@@ -1056,7 +1124,7 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
 
     profiles = []
     for m in members:
-        agg = _aggregate_member_metrics(conn, m["id"], days)
+        agg = _aggregate_member_metrics(conn, m["id"], days, window=window)
         tw = None
         try:
             fcd = first_commit_date(
@@ -1093,6 +1161,20 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
             "frameworks": frameworks_report(_fw_metrics(agg, days), period_days=days),
         })
 
+    return profiles
+
+
+def cmd_report_analysis(args: argparse.Namespace) -> None:
+    """Comprehensive analysis for every engineer, with cohort-relative standing (§0.5)."""
+    from ascend.analysis.normalization import cohort_stats, zscore
+
+    json_mode = getattr(args, "json", False)
+    copy = getattr(args, "copy", False)
+    days = getattr(args, "days", None) or 90
+    sort_key = getattr(args, "sort", None) or "name"
+    with closing(_get_conn()) as conn:
+        profiles = _analysis_profiles(conn, args, days)
+
     # Cohort-relative standing: for each dimension, z-score within the member's cohort.
     with_data = [p for p in profiles if p["has_data"]]
     by_cohort: dict[str, list] = {}
@@ -1101,6 +1183,8 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
     for _, group in by_cohort.items():
         for dim, key, lower_bad in _ANALYSIS_DIMENSIONS:
             measured = [g for g in group if g["metrics"][key] is not None]
+            if key == "human_review_rate" and len(measured) < 2:
+                continue
             values = [g["metrics"][key] for g in measured]
             stats = cohort_stats(values)
             # Summing identical fractions (e.g. three 0.1s) can round the mean
@@ -1121,7 +1205,6 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
         return (p["member"] or "").lower()
     profiles.sort(key=_sort_val)
 
-    conn.close()
     log_operation("report analysis", args={"days": days, "members": len(profiles)})
 
     result = {
@@ -1141,13 +1224,15 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
         "Per-engineer, all dimensions, absolute + cohort-relative (z within "
         "level/tenure/criticality). `*`=|z|>2 vs cohort. catchable-errors: not collected.\n"
     )
-    header = (f"{'Engineer':<22}{'Level':<10}{'Ten':>4}{'Mrg/wk':>7}{'Rev':>5}"
+    names = [_analysis_name(p["member"]) for p in profiles]
+    width = max(22, max(map(len, names), default=0) + 1)
+    header = (f"{'Engineer':<{width}}{'Level':<10}{'Ten':>4}{'Mrg/wk':>7}{'Rev':>5}"
               f"{'Reopen':>7}{'Bug%':>6}{'Stale':>7}{'Cyc85':>7}")
     parts.append(header)
     parts.append("-" * len(header))
-    for p in profiles:
+    for p, name in zip(profiles, names):
         if not p["has_data"]:
-            parts.append(f"{p['member'][:21]:<22}{p['level'][:9]:<10}  — no snapshot data in window")
+            parts.append(f"{name:<{width}}{p['level'][:9]:<10}  — no snapshot data in window")
             continue
         mk = p["metrics"]
         st = p.get("standing", {})
@@ -1157,7 +1242,7 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
             return f"{fmt.format(val)}{s}"
         tw = f"{p['tenure_weeks']:.0f}" if p["tenure_weeks"] is not None else "?"
         parts.append(
-            f"{p['member'][:21]:<22}{p['level'][:9]:<10}{tw:>4}"
+            f"{name:<{width}}{p['level'][:9]:<10}{tw:>4}"
             f"{mark('merges_per_week', mk['merges_per_week'], '{:.1f}'):>7}"
             f"{mark('reviews_given', mk['reviews_given'], '{:.0f}'):>5}"
             f"{mark('reopened', mk['reopened'], '{:.0f}'):>7}"
@@ -1168,7 +1253,7 @@ def cmd_report_analysis(args: argparse.Namespace) -> None:
     parts.append("\n## Human review rate")
     parts.append(
         "Share of merged PRs with human approval observed at collection. "
-        "Cohort z uses measured rates only. Rev above counts reviews given.\n"
+        "Cohort z requires at least two measured rates. Rev above counts reviews given.\n"
     )
     parts.append(_human_review_table(profiles))
     parts.append(
