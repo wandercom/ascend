@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sqlite3
-from contextlib import ExitStack
+import sys
+from contextlib import ExitStack, suppress
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -231,6 +233,29 @@ def cmd_meeting_list(args: argparse.Namespace) -> None:
         render_output(format_table(headers, table_rows))
 
 
+def _render_meeting(data: str | dict, *, copy: bool = False) -> None:
+    """Keep the clipboard copy independent of an early pipe close."""
+    stdout = sys.stdout
+    copy_pending = copy
+    if stdout is not None and getattr(stdout, "closed", False) is not True:
+        try:
+            render_output(data, json_mode=isinstance(data, dict), copy=copy)
+            # The copy ran after printing, even if the buffered flush fails.
+            copy_pending = False
+            if stdout is sys.__stdout__:
+                stdout.flush()
+        except BrokenPipeError:
+            # Prevent a retry at shutdown without closing a caller's stream.
+            if stdout is sys.__stdout__:
+                with suppress(BrokenPipeError):
+                    stdout.close()
+
+    if copy_pending:
+        from ascend.output import copy_to_clipboard
+        text = data if isinstance(data, str) else json.dumps(data, indent=2, default=str)
+        copy_to_clipboard(text)
+
+
 def cmd_meeting_show(args: argparse.Namespace) -> None:
     """Show full meeting details."""
     conn = _get_conn()
@@ -248,10 +273,7 @@ def cmd_meeting_show(args: argparse.Namespace) -> None:
     if not row:
         conn.close()
         message = f"Error: meeting {args.id} not found"
-        if getattr(args, "json", False):
-            render_output({"error": message}, json_mode=True)
-        else:
-            render_output(message)
+        _render_meeting({"error": message} if getattr(args, "json", False) else message)
         return
 
     items = conn.execute(
@@ -265,7 +287,7 @@ def cmd_meeting_show(args: argparse.Namespace) -> None:
     if getattr(args, "json", False):
         data = dict(row)
         data["items"] = [dict(i) for i in items]
-        render_output(data, json_mode=True, copy=getattr(args, "copy", False))
+        _render_meeting(data, copy=getattr(args, "copy", False))
     else:
         lines = [f"## Meeting {row['id']} — {row['date']}\n"]
         if row["member_name"]:
@@ -281,7 +303,7 @@ def cmd_meeting_show(args: argparse.Namespace) -> None:
                 lines.append(f"- [{status}] **{item['kind']}**: {item['content']}")
         if row["raw_text"]:
             lines.append(f"\n### Transcript\n\n{row['raw_text']}")
-        render_output("\n".join(lines), copy=getattr(args, "copy", False))
+        _render_meeting("\n".join(lines), copy=getattr(args, "copy", False))
 
 
 def cmd_meeting_search(args: argparse.Namespace) -> None:
