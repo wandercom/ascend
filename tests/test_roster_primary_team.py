@@ -1,12 +1,16 @@
 """Primary team assignments and rejected roster changes through the CLI."""
 
+import json
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
 from pathlib import Path
 
 import pytest
 
+from ascend.cli import main
+from ascend.commands import roster
 from ascend.db import init_db
 from tests.test_cli import _capture, _capture_json
 from tests.test_cli import isolated_home as isolated_home
@@ -67,6 +71,49 @@ def test_edit_primary_team_and_title(db: sqlite3.Connection, team: str) -> None:
     assert _memberships(db) == before
 
 
+@pytest.mark.parametrize("team", ["+3", "3", "003", " 3 ", "3.0", "3e0"])
+def test_add_prefers_existing_id_to_numeric_name(
+    db: sqlite3.Connection, team: str
+) -> None:
+    _capture_json(["team", "create", team])
+    added = _capture_json(["roster", "add", "Niva", f"--team={team}"])
+    row = db.execute("SELECT team_id FROM members WHERE id = ?", (added["id"],))
+    assert row.fetchone()["team_id"] == 3
+
+
+def test_edit_preserves_signed_team_name(db: sqlite3.Connection) -> None:
+    named = _capture_json(["team", "create", "+3"])
+    _capture(["roster", "edit", "12", "--team=+3"])
+    assert _capture_json(["roster", "show", "12"])["team_id"] == named["id"]
+
+
+@pytest.mark.parametrize(
+    "team, expected_id",
+    [
+        ("0", 0),
+        ("0e99999999999999999999", 0),
+        ("-3", -3),
+        ("٣", 3),
+        ("0" * 5000 + "3", 3),
+        ("9223372036854775807", 9223372036854775807),
+    ],
+    ids=["zero", "zero-large-exponent", "negative", "unicode", "padded", "max"],
+)
+def test_numeric_ids_round_trip(
+    db: sqlite3.Connection, team: str, expected_id: int
+) -> None:
+    db.executescript(
+        """INSERT INTO teams (id, name) VALUES
+           (0, 'Ash'), (-3, 'Oak'), (9223372036854775807, 'Elm');"""
+    )
+    _capture(["roster", "add", "Niva", f"--team={team}"])
+    shown = _capture_json(["roster", "show", "Niva"])
+    assert shown["team_id"] == expected_id
+    assert shown["team_name"] == db.execute(
+        "SELECT name FROM teams WHERE id = ?", (expected_id,)
+    ).fetchone()["name"]
+
+
 def _roster_state(db: sqlite3.Connection) -> tuple[list[dict[str, object]], ...]:
     return (
         [dict(row) for row in db.execute("SELECT * FROM members ORDER BY id")],
@@ -77,15 +124,19 @@ def _roster_state(db: sqlite3.Connection) -> tuple[list[dict[str, object]], ...]
 
 def _check_rejection(
     db: sqlite3.Connection, args: list[str], team: str, json_mode: bool
-) -> None:
+) -> str:
     before = _roster_state(db)
+    output = StringIO()
+    with redirect_stdout(output), pytest.raises(SystemExit) as exc:
+        main([*args, "--json"] if json_mode else args)
+    assert exc.value.code == 1
     if json_mode:
-        result = _capture_json(args)
+        result = json.loads(output.getvalue())
         assert isinstance(result, dict)
         assert isinstance(result.get("error"), str)
         message = result["error"]
     else:
-        message = _capture(args)
+        message = output.getvalue()
         assert message.lower().startswith("error")
     assert "team" in message.lower()
     assert team in message
@@ -93,6 +144,19 @@ def _check_rejection(
     assert "sqlite" not in message.lower()
     assert "traceback" not in message.lower()
     assert _roster_state(db) == before
+    return message
+
+
+@pytest.mark.parametrize(
+    "team", ["1e-99999999999999999999", "3.00000000000000001", "9223372036854775808"]
+)
+def test_numeric_input_cannot_round_to_another_team(
+    db: sqlite3.Connection, team: str
+) -> None:
+    db.execute("INSERT INTO teams (id, name) VALUES (0, 'Ash')")
+    db.commit()
+    args = ["roster", "add", "Tavi", "--team", team]
+    _check_rejection(db, args, team, json_mode=True)
 
 
 @pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
@@ -121,3 +185,86 @@ class TestMissingTeam:
     ) -> None:
         args = ["roster", "edit", "12", "--team", team]
         _check_rejection(db, args, team, json_mode)
+
+
+@pytest.mark.parametrize(
+    "team, json_mode",
+    [("Straẞe", True), ("Straẞe", False), ("strasse", True), ("straße", True)],
+)
+@pytest.mark.parametrize("command", [["add", "Niva"], ["edit", "12"]])
+def test_ambiguous_team_requires_id(
+    db: sqlite3.Connection, command: list[str], team: str, json_mode: bool
+) -> None:
+    _capture_json(["team", "create", "STRASSE"])
+    _capture_json(["team", "create", "Straße"])
+    args = ["roster", *command, "--team", team, "--title", "Lead"]
+    error = _check_rejection(db, args, team, json_mode)
+    assert "ambiguous" in error.lower()
+    assert "team id" in error.lower()
+
+
+def test_unique_unicode_name_and_explicit_id(db: sqlite3.Connection) -> None:
+    first = _capture_json(["team", "create", "STRASSE"])
+    _capture(["roster", "edit", "12", "--team", "Straẞe"])
+    assert _capture_json(["roster", "show", "12"])["team_id"] == first["id"]
+    second = _capture_json(["team", "create", "Straße"])
+    _capture(["roster", "edit", "12", "--team", str(second["id"])])
+    assert _capture_json(["roster", "show", "12"])["team_id"] == second["id"]
+
+
+@pytest.fixture
+def command_conn(
+    db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[sqlite3.Connection]:
+    db.execute("PRAGMA busy_timeout = 0")
+    with closing(roster._get_conn()) as conn:
+        conn.execute("PRAGMA busy_timeout = 0")
+        monkeypatch.setattr(roster, "_get_conn", lambda: conn)
+        yield conn
+
+
+@pytest.mark.usefixtures("command_conn")
+@pytest.mark.parametrize("command", [["add", "Tavi"], ["edit", "12"]])
+def test_unknown_team_with_another_writer(
+    db: sqlite3.Connection, command: list[str]
+) -> None:
+    db.execute("BEGIN IMMEDIATE")
+    args = ["roster", *command, "--team", "Unknown", "--title", "Lead"]
+    _check_rejection(db, args, "Unknown", json_mode=True)
+
+
+@pytest.mark.usefixtures("command_conn")
+@pytest.mark.parametrize(
+    "command, error",
+    [
+        (["add", "Niva", "--github", "sola"], "already exists"),
+        (["edit", "404"], "member '404' not found"),
+    ],
+)
+def test_member_errors_do_not_need_a_write_lock(
+    db: sqlite3.Connection, command: list[str], error: str
+) -> None:
+    db.execute("UPDATE members SET github = 'sola' WHERE id = 12")
+    db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    before = _roster_state(db)
+    assert error in _capture(["roster", *command, "--team", "Fern"])
+    assert _roster_state(db) == before
+
+
+@pytest.mark.parametrize("command", [["add", "Niva"], ["edit", "12"]])
+def test_team_is_rechecked_after_another_writer_renames_it(
+    db: sqlite3.Connection, command_conn: sqlite3.Connection, command: list[str]
+) -> None:
+    db.execute("UPDATE teams SET name = 'Elm' WHERE id = 7")
+
+    # The first read sees Fern. Commit the rename just as the command takes the lock.
+    def finish_rename(sql: str) -> None:
+        if sql.startswith("BEGIN"):
+            db.commit()
+
+    command_conn.set_trace_callback(finish_rename)
+    args = ["roster", *command, "--team", "Fern", "--title", "Lead"]
+    _check_rejection(db, args, "Fern", json_mode=False)
+    assert not db.in_transaction
+    db.execute("BEGIN IMMEDIATE")
