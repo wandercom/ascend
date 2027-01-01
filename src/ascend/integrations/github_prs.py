@@ -9,6 +9,7 @@ and the read is reported incomplete, naming the repository.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -16,6 +17,7 @@ from pydantic import BaseModel
 
 from ascend.integrations import github
 from ascend.sync_windows import Window
+from ascend.worktime import parse_instant
 
 FIELDS = (
     "number,title,author,state,createdAt,updatedAt,mergedAt,closedAt,"
@@ -25,6 +27,12 @@ LIMIT = 100
 _ONE_SECOND = timedelta(seconds=1)
 # Nothing on GitHub was created before GitHub existed.
 _EARLIEST = datetime(2008, 1, 1, tzinfo=timezone.utc)
+# fromisoformat assumes midnight for a bare calendar or week date and can
+# mistake an offset for a clock. Require an explicit hour after the date.
+_DATE_AND_HOUR = re.compile(
+    r"(?:\d{4}-?\d{2}-?\d{2}|\d{4}-?W\d{2}(?:-?\d)?)"
+    r"[^Z+-]\d{2}"
+)
 
 
 class PullRead(BaseModel):
@@ -50,6 +58,25 @@ def _whole_second(moment: datetime) -> datetime:
     return moment.astimezone(timezone.utc).replace(microsecond=0)
 
 
+def _invalid_constant(value: str) -> None:
+    """Reject the non-JSON numbers NaN and Infinity accepted by Python's decoder."""
+    raise ValueError(f"invalid JSON number: {value}")
+
+
+def _check_merge_time(row: dict[str, Any]) -> None:
+    """A merged row needs a time the exact window filter can read."""
+    value = row.get("mergedAt")
+    stamp = value.strip() if isinstance(value, str) else ""
+    try:
+        merged_at = parse_instant(stamp) if _DATE_AND_HOUR.match(stamp) else None
+    except OverflowError:  # converting to UTC would exceed the datetime range
+        merged_at = None
+    if merged_at is None:
+        number = row.get("number")
+        label = f" #{number}" if type(number) is int else ""
+        raise _ReadFailed(f"missing or unreadable mergedAt for merged pull request{label}")
+
+
 def _list(repo_slug: str, state: str, search: Optional[str]) -> list[dict[str, Any]]:
     cmd = ["gh", "pr", "list", "--repo", repo_slug, "--json", FIELDS, "--state", state]
     if search:
@@ -60,11 +87,14 @@ def _list(repo_slug: str, state: str, search: Optional[str]) -> list[dict[str, A
         detail = (stderr or "").strip().splitlines()
         raise _ReadFailed(f"gh pr list failed: {(detail[0] if detail else 'no output')[:160]}")
     try:
-        rows = json.loads(stdout) if stdout.strip() else []
-    except json.JSONDecodeError as exc:
+        rows = json.loads(stdout, parse_constant=_invalid_constant)
+    except (TypeError, ValueError, RecursionError) as exc:
         raise _ReadFailed("gh pr list returned unreadable JSON") from exc
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise _ReadFailed("gh pr list returned an unexpected shape")
+    if state == "merged":
+        for row in rows:
+            _check_merge_time(row)
     return rows
 
 
